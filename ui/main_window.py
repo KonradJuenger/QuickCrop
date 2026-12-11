@@ -40,7 +40,7 @@ class MainWindow(QMainWindow):
         
         self.main_layout = QVBoxLayout(self.central_widget)
         self.main_layout.setContentsMargins(16, 16, 16, 12)
-        self.main_layout.setSpacing(10)
+        self.main_layout.setSpacing(12)
         
         # Settings
         self.settings = QSettings("QuickCrop", "QuickCrop")
@@ -64,8 +64,8 @@ class MainWindow(QMainWindow):
         self.main_layout.addWidget(self.editor_container, stretch=1)
         editor_layout = QHBoxLayout(self.editor_container)
         editor_layout.setContentsMargins(0, 0, 0, 0)
-        editor_layout.setSpacing(12)
-        editor_layout.addWidget(self.create_image_sidebar())
+        editor_layout.setSpacing(16)
+        editor_layout.addLayout(self.create_image_sidebar())
 
         self.canvas = Canvas()
         stage_layout = QVBoxLayout()
@@ -160,12 +160,7 @@ class MainWindow(QMainWindow):
     def create_empty_state(self):
         container = QWidget()
         layout = QVBoxLayout(container)
-        drop_zone = QFrame()
-        drop_zone.setObjectName("emptyDropZone")
-        drop_zone.setMinimumWidth(396)
-        content = QVBoxLayout(drop_zone)
-        content.setContentsMargins(32, 34, 32, 34)
-        content.setSpacing(8)
+        layout.setSpacing(8)
         center = Qt.AlignmentFlag.AlignHCenter
         title = QLabel("Add images to start")
         title.setObjectName("emptyTitle")
@@ -174,19 +169,16 @@ class MainWindow(QMainWindow):
         load = self._action_button("Load Images", self.load_images_dialog)
         load.setProperty("primary", True)
 
-        content.addWidget(title, alignment=center)
-        content.addWidget(hint, alignment=center)
-        content.addSpacing(8)
-        content.addWidget(load, alignment=center)
-        layout.addWidget(drop_zone, alignment=Qt.AlignmentFlag.AlignCenter)
+        layout.addStretch()
+        layout.addWidget(title, alignment=center)
+        layout.addWidget(hint, alignment=center)
+        layout.addSpacing(8)
+        layout.addWidget(load, alignment=center)
+        layout.addStretch()
         return container
 
     def create_image_sidebar(self):
-        panel = QWidget()
-        panel.setObjectName("imageSidebar")
-        panel.setFixedWidth(212)
-        sidebar = QVBoxLayout(panel)
-        sidebar.setContentsMargins(9, 8, 9, 8)
+        sidebar = QVBoxLayout()
         sidebar.setSpacing(8)
         header = QHBoxLayout()
         title = QLabel("Images")
@@ -215,14 +207,13 @@ class MainWindow(QMainWindow):
             for button in buttons:
                 row.addWidget(button, stretch=1)
             sidebar.addLayout(row)
-        return panel
+        return sidebar
 
     def create_crop_toolbar(self):
         container = QWidget()
-        container.setObjectName("cropToolbar")
         layout = QHBoxLayout(container)
-        layout.setContentsMargins(8, 6, 8, 6)
-        layout.setSpacing(6)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
 
         self.tool_combo = QComboBox()
         self.tool_combo.setAccessibleName("Editing tool")
@@ -315,7 +306,7 @@ class MainWindow(QMainWindow):
             rows.addWidget(value, index, 1)
 
         self.canvas_status = QLabel()
-        self.canvas_status.setObjectName("canvasStatus")
+        self.canvas_status.setObjectName("secondaryText")
         self.canvas_status.hide()
         overlay = QGridLayout(viewport)
         overlay.setContentsMargins(12, 12, 12, 12)
@@ -356,16 +347,15 @@ class MainWindow(QMainWindow):
                 scale = (right - left) / width if mode == "Width" else (bottom - top) / height
                 scale_text = f"{scale:.4f}".rstrip("0").rstrip(".") + "×"
                 if scale < 1:
-                    scale_text = f"<b>{scale_text} · Upscaled</b>"
+                    scale_text = f'<span style="color: #a62620">{scale_text}</span>'
         self.output_size_label.setText(output_text)
         self.scale_factor_label.setText(scale_text)
         self.image_info.show()
 
     def create_inpaint_controls(self):
         self.inpaint_controls = QWidget()
-        self.inpaint_controls.setObjectName("inpaintToolbar")
         row = QHBoxLayout(self.inpaint_controls)
-        row.setContentsMargins(8, 5, 8, 5)
+        row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(8)
         self.inpaint_hint = QLabel()
         self.inpaint_hint.setObjectName("secondaryText")
@@ -584,9 +574,8 @@ class MainWindow(QMainWindow):
 
     def create_arrange_toolbar(self):
         container = QWidget()
-        container.setObjectName("arrangeToolbar")
         layout = QHBoxLayout(container)
-        layout.setContentsMargins(8, 6, 8, 6)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
         back = self._action_button("Back to Crop", lambda: self.toggle_arrange_mode(False))
         hint = QLabel("Drag images to reorder")
@@ -623,8 +612,8 @@ class MainWindow(QMainWindow):
         container = QWidget()
         container.setObjectName("exportToolbar")
         layout = QHBoxLayout(container)
-        layout.setContentsMargins(8, 6, 8, 6)
-        layout.setSpacing(7)
+        layout.setContentsMargins(0, 10, 0, 0)
+        layout.setSpacing(8)
 
         self.downsample_btn = QCheckBox("Downsample")
         self.downsample_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)

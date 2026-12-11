@@ -1,61 +1,37 @@
 QWidget#centralWidget {
-    background-color: #eeeeee;
-}
-
-QWidget#imageSidebar, QWidget#cropToolbar, QWidget#arrangeToolbar,
-QWidget#inpaintToolbar, QWidget#exportToolbar, QListWidget#cameraRoll {
-    background-color: #fafafa;
-    border: 1px solid #d6d6d6;
-    border-radius: 8px;
-}
-
-QFrame#emptyDropZone {
-    background-color: #f7f7f7;
-    border: 1px dashed #ababab;
-    border-radius: 12px;
+    background-color: #f5f5f5;
 }
 
 QFrame#imageInfo {
     background-color: #fafafa;
-    border: 1px solid #cacaca;
-    border-radius: 7px;
+    border: 1px solid #d2d2d2;
+    border-radius: 6px;
 }
 
-QLabel#emptyTitle {
-    color: #242424;
+#centralWidget QLabel, #centralWidget QCheckBox {
+    color: #252525;
+}
+
+#centralWidget QLabel#emptyTitle {
     font-size: 24px;
     font-weight: 600;
 }
 
-QLabel#sectionTitle {
-    color: #242424;
+#centralWidget QLabel#sectionTitle {
     font-weight: 600;
 }
 
-QLabel#secondaryText {
-    color: #565656;
+#centralWidget QLabel#secondaryText {
+    color: #595959;
 }
 
-QLabel#canvasStatus {
-    color: #e6e6e6;
-}
-
-QPushButton, QLineEdit {
-    background-color: #f7f7f7;
+QPushButton {
+    background-color: #ffffff;
     border: 1px solid #cdcdcd;
     border-radius: 5px;
     color: #252525;
     min-height: 28px;
-    padding: 0 9px;
-}
-
-QComboBox, QSpinBox {
-    min-height: 28px;
-}
-
-QComboBox QAbstractItemView {
-    border: 1px solid #c5c5c5;
-    padding: 3px;
+    padding: 0 11px;
 }
 
 QPushButton[tool="true"] {
@@ -68,9 +44,9 @@ QPushButton[quiet="true"], QPushButton[tool="true"] {
     border-color: transparent;
 }
 
-QPushButton:hover, QLineEdit:hover {
+QPushButton:hover {
     background-color: #eeeeee;
-    border-color: #b0b0b0;
+    border-color: #a5a5a5;
 }
 
 QPushButton[quiet="true"]:hover, QPushButton[tool="true"]:hover {
@@ -79,132 +55,67 @@ QPushButton[quiet="true"]:hover, QPushButton[tool="true"]:hover {
 }
 
 QPushButton:pressed {
-    background-color: #dddddd;
+    background-color: #dedede;
 }
 
-QPushButton:checked, QPushButton[quiet="true"]:checked {
+QPushButton:checked {
     background-color: #dedede;
-    border-color: #a4a4a4;
+    border-color: #a0a0a0;
     color: #242424;
 }
 
 QPushButton[primary="true"] {
-    background-color: #333333;
-    border-color: #333333;
+    background-color: #383838;
+    border-color: #383838;
     color: #ffffff;
     font-weight: 600;
-    padding: 0 15px;
+    padding: 0 16px;
 }
 
 QPushButton[primary="true"]:hover {
-    background-color: #454545;
+    background-color: #292929;
 }
 
 QPushButton[primary="true"]:pressed {
-    background-color: #222222;
+    background-color: #161616;
 }
 
-QPushButton:focus, QLineEdit:focus,
-QPushButton[quiet="true"]:focus, QPushButton[tool="true"]:focus {
-    border-color: #414141;
+QPushButton:focus {
+    border: 2px solid #383838;
 }
 
 QPushButton[primary="true"]:focus {
-    border: 2px solid #787878;
+    border: 2px solid #161616;
 }
 
-QPushButton:disabled, QPushButton[primary="true"]:disabled, QLineEdit:disabled {
+QPushButton:disabled, QPushButton[primary="true"]:disabled {
     background-color: #eeeeee;
-    border-color: #d7d7d7;
-    color: #6b6b6b;
-}
-
-QMenu {
-    background-color: #fafafa;
-    border: 1px solid #c7c7c7;
-    padding: 4px;
-}
-
-QMenu::item {
-    padding: 6px 16px 6px 27px;
-    border-radius: 4px;
-}
-
-QMenu::item:selected {
-    background-color: #e3e3e3;
-    color: #222222;
-}
-
-QMenu::separator {
-    height: 1px;
-    margin: 4px;
-    background-color: #d9d9d9;
+    border-color: #d9d9d9;
+    color: #707070;
 }
 
 QListWidget#imageList {
-    background-color: #f0f0f0;
-    border: 1px solid #dddddd;
-    border-radius: 6px;
-    padding: 3px;
+    background-color: #eeeeee;
+    border: 1px solid #d9d9d9;
+    border-radius: 5px;
+    color: #252525;
+    padding: 4px;
 }
 
 QListWidget#imageList::item {
-    border-radius: 4px;
-    padding: 4px 7px;
-    min-height: 24px;
+    border-radius: 3px;
+    padding: 5px 8px;
 }
 
 QListWidget#imageList::item:hover {
-    background-color: #e7e7e7;
+    background-color: #e6e6e6;
 }
 
 QListWidget#imageList::item:selected {
-    background-color: #4a4a4a;
-    color: #ffffff;
+    background-color: #dedede;
+    color: #242424;
 }
 
-QListWidget#cameraRoll::item {
-    margin: 0;
-    padding: 0;
-    background: transparent;
-    border: none;
-    outline: none;
-}
-
-QListWidget QScrollBar:horizontal, QListWidget QScrollBar:vertical {
-    border: none;
-    background: transparent;
-    height: 7px;
-    width: 7px;
-    margin: 0;
-}
-
-QListWidget QScrollBar::handle {
-    background: #b0b0b0;
-    border-radius: 3px;
-    min-width: 16px;
-    min-height: 16px;
-}
-
-QListWidget QScrollBar::handle:hover {
-    background: #888888;
-}
-
-QListWidget QScrollBar::add-line, QListWidget QScrollBar::sub-line {
-    width: 0;
-    height: 0;
-    border: none;
-}
-
-QProgressBar {
-    background-color: #d8d8d8;
-    border: none;
-    border-radius: 3px;
-    min-height: 6px;
-    max-height: 6px;
-}
-
-QProgressBar::chunk {
-    background-color: #535353;
-    border-radius: 3px;
+QWidget#exportToolbar {
+    border-top: 1px solid #d9d9d9;
 }

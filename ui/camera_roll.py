@@ -1,6 +1,6 @@
-from PySide6.QtCore import QRect, QRectF, QSize, Qt, QThreadPool, QTimer, Signal
-from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import QListWidget, QListWidgetItem, QScroller, QStyle, QStyledItemDelegate
+from PySide6.QtWidgets import QListWidget, QListWidgetItem, QScroller, QStyledItemDelegate, QStyleOptionViewItem, QStyle
+from PySide6.QtCore import Signal, QSize, QThreadPool, Qt, QRect, QPoint, QTimer
+from PySide6.QtGui import QIcon, QPixmap, QPainter, QColor, QPen
 
 from ui.thumbnail_loader import ThumbnailLoader
 
@@ -32,29 +32,36 @@ class CameraRollDelegate(QStyledItemDelegate):
         y = cell_rect.y() + (cell_rect.height() - icon_size.height()) // 2
         draw_rect = QRect(x, y, target_w, icon_size.height())
 
-        painter.save()
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        mask = QPainterPath()
-        mask.addRoundedRect(QRectF(draw_rect), 4, 4)
-        painter.setClipPath(mask, Qt.ClipOperation.IntersectClip)
         if not isinstance(icon, QIcon) or icon.isNull():
-            painter.fillRect(draw_rect, QColor("#dedede"))
+            painter.save()
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#e8e8e8"))
+            painter.drawRoundedRect(draw_rect, 3, 3)
+            painter.restore()
         elif is_hidden:
-            image = icon.pixmap(icon_size).toImage().convertToFormat(QImage.Format.Format_Grayscale8)
+            from PySide6.QtGui import QImage
+            pixmap = icon.pixmap(icon_size)
+            # Stretch the pixmap if we are shrinking
+            if not self._grid_mode:
+                pixmap = pixmap.scaled(target_w, icon_size.height(), Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            
+            image = pixmap.toImage().convertToFormat(QImage.Format.Format_Grayscale8)
+            painter.save()
             painter.setOpacity(0.4)
             painter.drawImage(draw_rect, image)
+            painter.restore()
         else:
             painter.drawPixmap(draw_rect, icon.pixmap(icon_size))
-        painter.restore()
 
-        if option.state & QStyle.StateFlag.State_Selected:
+        # Selection underline in the filmstrip.
+        if (option.state & QStyle.StateFlag.State_Selected) and not self._grid_mode:
             painter.save()
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(QColor("#f5f5f5"), 2))
-            painter.drawRoundedRect(QRectF(draw_rect), 4, 4)
-            painter.setPen(QPen(QColor("#444444"), 2))
-            painter.drawRoundedRect(QRectF(draw_rect).adjusted(-2, -2, 2, 2), 6, 6)
+            pen = QPen(QColor("#383838"))
+            pen.setWidth(3)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            y_line = draw_rect.bottom() + 6
+            painter.drawLine(draw_rect.left(), y_line, draw_rect.right(), y_line)
             painter.restore()
 
     def sizeHint(self, option, index):
@@ -86,7 +93,6 @@ class CameraRoll(QListWidget):
 
     def __init__(self):
         super().__init__()
-        self.setObjectName("cameraRoll")
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setViewMode(QListWidget.ViewMode.IconMode)
         self.setFlow(QListWidget.Flow.LeftToRight)
@@ -120,6 +126,45 @@ class CameraRoll(QListWidget):
         self._layout_timer.setSingleShot(True)
         self._layout_timer.setInterval(50)
         self._layout_timer.timeout.connect(self._do_update_grid_layout)
+
+        self.setStyleSheet("""
+            QListWidget {
+                background-color: #f5f5f5;
+                border: none;
+            }
+            QListWidget::item {
+                margin: 0px;
+                padding: 0px;
+                background: transparent;
+                border: none;
+                outline: none;
+            }
+            QListWidget::item:selected {
+                background: transparent;
+                border: none;
+                outline: none;
+            }
+            QScrollBar:horizontal, QScrollBar:vertical {
+                border: none;
+                background: transparent;
+                height: 6px;
+                width: 6px;
+                margin: 0px;
+            }
+            QScrollBar::handle {
+                background: #b6b6b6;
+                border-radius: 3px;
+            }
+            QScrollBar::handle:hover {
+                background: #909090;
+            }
+            QScrollBar::add-line, QScrollBar::sub-line {
+                width: 0px;
+                height: 0px;
+                background: none;
+                border: none;
+            }
+        """)
 
         self.delegate = CameraRollDelegate(self)
         self.setItemDelegate(self.delegate)

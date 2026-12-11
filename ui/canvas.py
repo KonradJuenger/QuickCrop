@@ -26,7 +26,7 @@ class Canvas(QGraphicsView):
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.NoAnchor)
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.NoAnchor)
         
-        self.setBackgroundBrush(QBrush(QColor("#373737")))
+        self.setBackgroundBrush(QBrush(QColor("#eaeaea")))
         
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         
@@ -464,8 +464,8 @@ class Canvas(QGraphicsView):
             
         # Custom colors based on mode
         if self.preview_mode:
-            brush_color = QColor(0, 0, 0, 105)
-            pen_color = QColor(255, 255, 255, 220)
+            brush_color = QColor(150, 150, 150, 120)
+            pen_color = QColor(100, 100, 100, 220)
         else:
             # Edit mode: Much darker overlay area and white arrow
             brush_color = QColor(0, 0, 0, 120)
