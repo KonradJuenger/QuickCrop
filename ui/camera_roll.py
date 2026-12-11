@@ -2,6 +2,8 @@ from PySide6.QtWidgets import QListWidget, QListWidgetItem, QScroller, QStyledIt
 from PySide6.QtCore import Signal, QSize, QThreadPool, Qt, QRect, QPoint, QTimer
 from PySide6.QtGui import QIcon, QPixmap, QPainter, QColor, QPen
 
+from ui.thumbnail_loader import ThumbnailLoader
+
 
 class CameraRollDelegate(QStyledItemDelegate):
     """Custom delegate: draws icon centered at iconSize within the cell, with selection indicator."""
@@ -17,9 +19,6 @@ class CameraRollDelegate(QStyledItemDelegate):
         is_hidden = index.data(101) or False
         icon = index.data(Qt.ItemDataRole.DecorationRole)
 
-        if not isinstance(icon, QIcon) or icon.isNull():
-            return
-
         # Center the icon within the cell
         icon_size = option.decorationSize
         cell_rect = option.rect
@@ -33,10 +32,15 @@ class CameraRollDelegate(QStyledItemDelegate):
         y = cell_rect.y() + (cell_rect.height() - icon_size.height()) // 2
         draw_rect = QRect(x, y, target_w, icon_size.height())
 
-        pixmap = icon.pixmap(icon_size)
-
-        if is_hidden:
+        if not isinstance(icon, QIcon) or icon.isNull():
+            painter.save()
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#e8e8e8"))
+            painter.drawRoundedRect(draw_rect, 3, 3)
+            painter.restore()
+        elif is_hidden:
             from PySide6.QtGui import QImage
+            pixmap = icon.pixmap(icon_size)
             # Stretch the pixmap if we are shrinking
             if not self._grid_mode:
                 pixmap = pixmap.scaled(target_w, icon_size.height(), Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
@@ -47,15 +51,16 @@ class CameraRollDelegate(QStyledItemDelegate):
             painter.drawImage(draw_rect, image)
             painter.restore()
         else:
-            painter.drawPixmap(draw_rect, pixmap)
+            painter.drawPixmap(draw_rect, icon.pixmap(icon_size))
 
-        # Selection indicator: thick blue line below the image (normal mode only)
+        # Selection underline in the filmstrip.
         if (option.state & QStyle.StateFlag.State_Selected) and not self._grid_mode:
             painter.save()
-            pen = QPen(QColor("#2979FF"))
+            pen = QPen(QColor("#383838"))
             pen.setWidth(3)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
             painter.setPen(pen)
-            y_line = draw_rect.bottom() + 10
+            y_line = draw_rect.bottom() + 6
             painter.drawLine(draw_rect.left(), y_line, draw_rect.right(), y_line)
             painter.restore()
 
@@ -124,7 +129,7 @@ class CameraRoll(QListWidget):
 
         self.setStyleSheet("""
             QListWidget {
-                background-color: white;
+                background-color: #f5f5f5;
                 border: none;
             }
             QListWidget::item {
@@ -142,16 +147,16 @@ class CameraRoll(QListWidget):
             QScrollBar:horizontal, QScrollBar:vertical {
                 border: none;
                 background: transparent;
-                height: 4px;
-                width: 4px;
+                height: 6px;
+                width: 6px;
                 margin: 0px;
             }
             QScrollBar::handle {
-                background: #ddd;
-                border-radius: 2px;
+                background: #b6b6b6;
+                border-radius: 3px;
             }
             QScrollBar::handle:hover {
-                background: #ccc;
+                background: #909090;
             }
             QScrollBar::add-line, QScrollBar::sub-line {
                 width: 0px;
@@ -165,28 +170,34 @@ class CameraRoll(QListWidget):
         self.setItemDelegate(self.delegate)
 
         self.thread_pool = QThreadPool()
-        self.thread_pool.setMaxThreadCount(4)
+        self.thread_pool.setMaxThreadCount(2)
 
         self.path_to_item = {}
-        self.active_workers = {} # (type, path) -> worker
+        self.active_workers = {}
+        self.thumbnail_keys = {}
+        self.pending_thumbnails = {}
+        self.thumbnail_timer = QTimer(self)
+        self.thumbnail_timer.setSingleShot(True)
+        self.thumbnail_timer.timeout.connect(self._start_thumbnail_requests)
         self.aspect_ratio = 4 / 5
         self.set_aspect_ratio("4:5")
 
     # ── Item management ─────────────────────────────────────────
 
-    def add_image(self, filename: str, path: str, crop_rect=None):
+    def add_image(self, filename: str, path: str, *, source_path=None, index=None,
+                  crop_rect=None, rotation=0, flip_h=False, flip_v=False, outpaint=False, defer_thumbnail=False):
         item = QListWidgetItem("")
         item.setData(100, path)
         item.setData(101, False)
+        item.setData(102, source_path or path)
+        item.setData(103, (crop_rect, rotation, flip_h, flip_v, outpaint))
         item.setToolTip(filename)
         item.setFlags(item.flags() | Qt.ItemFlag.ItemIsDragEnabled | Qt.ItemFlag.ItemIsSelectable)
-        self.addItem(item)
+        self.insertItem(self.count() if index is None else index, item)
         self.path_to_item[path] = item
 
-        if crop_rect:
-            self.update_thumbnail(path, crop_rect)
-        else:
-            self.refresh_thumbnail(path)
+        if not defer_thumbnail:
+            self.update_thumbnail(path, *item.data(103))
 
     # ── Normal mode (horizontal strip) ──────────────────────────
 
@@ -199,17 +210,17 @@ class CameraRoll(QListWidget):
             except (ValueError, ZeroDivisionError):
                 self.aspect_ratio = 4/5
 
-        base_h = 100
+        base_h = 88
         base_w = int(base_h * self.aspect_ratio)
 
         # IconMode supports variable width items via gridSize(0, 0) or by not setting it
         # and relying on sizeHint if we use IconMode + Flow::LeftToRight + Wrapping::False
         self.setIconSize(QSize(base_w, base_h))
         self.setGridSize(QSize()) # Disable fixed grid size to allow variable width
-        self.setFixedHeight(base_h + 23)
+        self.setFixedHeight(base_h + 28)
 
-        for path in self.path_to_item:
-            self.refresh_thumbnail(path)
+        for path, item in self.path_to_item.items():
+            self.update_thumbnail(path, *item.data(103))
 
     # ── Grid mode (arrange) ─────────────────────────────────────
 
@@ -348,47 +359,52 @@ class CameraRoll(QListWidget):
 
     # ── Thumbnail loading ───────────────────────────────────────
 
-    def refresh_thumbnail(self, path, rotation=0, flip_h=False, flip_v=False):
-        if path in self.path_to_item:
-            from ui.thumbnail_loader import ThumbnailLoader
-            loader = ThumbnailLoader(
-                path, 
-                size=(self.iconSize().width(), self.iconSize().height()),
-                rotation=rotation,
-                flip_h=flip_h,
-                flip_v=flip_v
-            )
-            loader.signals.finished.connect(self._on_thumbnail_loaded)
-            
-            # Keep reference to prevent GC in PySide6
-            self.active_workers[('thumb', path)] = loader
-            self.thread_pool.start(loader)
+    def set_source_path(self, entry, source_path):
+        item = self.path_to_item[entry]
+        item.setData(102, source_path)
+        self.update_thumbnail(entry, *item.data(103))
 
-    def update_thumbnail(self, path, crop_rect, rotation=0, flip_h=False, flip_v=False):
-        if path in self.path_to_item:
-            from ui.thumbnail_loader import ThumbnailLoader
-            loader = ThumbnailLoader(
-                path, 
-                size=(self.iconSize().width(), self.iconSize().height()), 
-                crop_rect=crop_rect,
-                rotation=rotation,
-                flip_h=flip_h,
-                flip_v=flip_v
-            )
+    def update_thumbnail(self, path, crop_rect=None, rotation=0, flip_h=False, flip_v=False, outpaint=False, *, image=None):
+        item = self.path_to_item.get(path)
+        if item is None:
+            return
+
+        crop = (crop_rect, rotation, flip_h, flip_v, outpaint)
+        key = (item.data(102), self.iconSize().toTuple(), crop)
+        if self.thumbnail_keys.get(path) == key:
+            return
+
+        item.setData(103, crop)
+        previous = self.active_workers.get(path)
+        if previous is not None:
+            previous.superseded = True
+        self.thumbnail_keys[path] = key
+        self.pending_thumbnails[path] = key, image
+        if not self.thumbnail_timer.isActive():
+            self.thumbnail_timer.start()
+
+    def _start_thumbnail_requests(self):
+        selected = self.currentItem()
+        selected_path = selected.data(100) if selected else None
+        for path, ((source, size, crop), image) in self.pending_thumbnails.items():
+            loader = ThumbnailLoader(source, path, size, *crop, image=image)
             loader.signals.finished.connect(self._on_thumbnail_loaded)
-            
-            # Keep reference to prevent GC in PySide6
-            self.active_workers[('thumb', path)] = loader
-            self.thread_pool.start(loader)
+            self.active_workers[path] = loader
+            self.thread_pool.start(loader, int(path == selected_path))
+        self.pending_thumbnails.clear()
 
     def _on_thumbnail_loaded(self, path, image):
-        # Cleanup worker reference
-        if ('thumb', path) in self.active_workers:
-            del self.active_workers[('thumb', path)]
-            
-        if path in self.path_to_item:
-            item = self.path_to_item[path]
-            item.setIcon(QIcon(QPixmap.fromImage(image)))
+        worker = self.active_workers.get(path)
+        if worker is None or self.sender() is not worker.signals:
+            return
+
+        del self.active_workers[path]
+        if worker.superseded:
+            return
+        if image.isNull():
+            self.thumbnail_keys.pop(path, None)
+        else:
+            self.path_to_item[path].setIcon(QIcon(QPixmap.fromImage(image)))
 
     # ── Selection / visibility ──────────────────────────────────
 
@@ -422,8 +438,17 @@ class CameraRoll(QListWidget):
             row = self.row(item)
             self.takeItem(row)
             del self.path_to_item[path]
+            self.pending_thumbnails.pop(path, None)
+            self.thumbnail_keys.pop(path, None)
+            worker = self.active_workers.pop(path, None)
+            if worker is not None:
+                worker.superseded = True
 
     def clear(self):
+        self.thumbnail_timer.stop()
+        self.pending_thumbnails.clear()
+        self.thumbnail_keys.clear()
         self.thread_pool.clear()
+        self.active_workers.clear()
         self.path_to_item.clear()
         super().clear()

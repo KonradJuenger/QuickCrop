@@ -1,13 +1,23 @@
-from PySide6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, 
-                             QDockWidget, QToolBar, QComboBox, QPushButton, QFileDialog, QFrame,
-                             QInputDialog, QMessageBox)
-from PySide6.QtCore import Qt, QSize, QTimer
-from PySide6.QtGui import QIcon, QFont
-import platform
+from PySide6.QtWidgets import (
+    QAbstractButton, QAbstractSpinBox, QApplication, QCheckBox, QComboBox,
+    QFileDialog, QFrame, QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow,
+    QMenu, QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget,
+)
+from PySide6.QtCore import QEvent, QSettings, QSignalBlocker, QSize, QStandardPaths, Qt, QThreadPool, QTimer
+from PySide6.QtGui import QIcon, QPalette, QPixmap
+from importlib.util import find_spec
+from itertools import count
+import os
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+from core.image_loader import VALID_EXTENSIONS
 from core.paths import get_resource_path
+from core.processor import calculate_default_crop, export_geometry, rotated_image_size
 from ui.image_list import ImageList
 from ui.camera_roll import CameraRoll
 from ui.canvas import Canvas
+from ui.inpaint_worker import InpaintWorker
+from ui.outpaint_preview_worker import OutpaintPreviewWorker
 from core.image_cache import ImageCache
 
 class MainWindow(QMainWindow):
@@ -22,18 +32,17 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("QuickCrop")
         self.setWindowIcon(QIcon(get_resource_path("resources/quickcrop_icon.svg")))
         self.resize(1200, 800)
+        self.setAcceptDrops(True)
 
-        # Central Widget (Sort of, actually using Layouts)
         self.central_widget = QWidget()
         self.central_widget.setObjectName("centralWidget")
         self.setCentralWidget(self.central_widget)
         
         self.main_layout = QVBoxLayout(self.central_widget)
-        self.main_layout.setContentsMargins(20, 20, 20, 0)
-        self.main_layout.setSpacing(15)
+        self.main_layout.setContentsMargins(16, 16, 16, 12)
+        self.main_layout.setSpacing(12)
         
         # Settings
-        from PySide6.QtCore import QSettings
         self.settings = QSettings("QuickCrop", "QuickCrop")
         self.output_dir = self.settings.value("output_dir", "")
         
@@ -46,134 +55,44 @@ class MainWindow(QMainWindow):
         self.res_value = int(self.settings.value("res_value", 1080))
         self.res_mode = self.settings.value("res_mode", "Width")
 
-        # Toolbar (Stacked Widget)
-        from PySide6.QtWidgets import QStackedWidget
-        self.toolbar_stack = QStackedWidget()
-        self.main_layout.addWidget(self.toolbar_stack)
-        
-        self.create_normal_toolbar()
-        self.create_arrange_toolbar()
-        self.toolbar_stack.setCurrentIndex(0)
-        
-        # Editor Container (for Normal Mode)
+        self.empty_state = self.create_empty_state()
+        self.main_layout.addWidget(self.empty_state, stretch=1)
+        self.arrange_toolbar = self.create_arrange_toolbar()
+        self.main_layout.addWidget(self.arrange_toolbar)
+
         self.editor_container = QWidget()
         self.main_layout.addWidget(self.editor_container, stretch=1)
-        self.editor_layout = QHBoxLayout(self.editor_container)
-        self.editor_layout.setContentsMargins(0, 0, 0, 0)
-        self.editor_layout.setSpacing(20)
-        
-        # Left Panel - Image List
-        left_panel_layout = QVBoxLayout()
-        self.editor_layout.addLayout(left_panel_layout)
-        
-        self.image_list = ImageList()
-        left_panel_layout.addWidget(self.image_list)
-        
-        # Clear Images Button
-        self.clear_btn = QPushButton("Clear Images")
-        self.clear_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.clear_btn.clicked.connect(self.clear_images)
-        left_panel_layout.addWidget(self.clear_btn)
-        
-        # Center - Canvas
+        editor_layout = QHBoxLayout(self.editor_container)
+        editor_layout.setContentsMargins(0, 0, 0, 0)
+        editor_layout.setSpacing(16)
+        editor_layout.addLayout(self.create_image_sidebar())
+
         self.canvas = Canvas()
-        self.editor_layout.addWidget(self.canvas, stretch=1)
-        
-        # Right Panel - Tools
-        right_panel = QVBoxLayout()
-        self.editor_layout.addLayout(right_panel)
-        
-        icon_size = QSize(24, 24)
-        if platform.system() == "Darwin":
-            tool_button_size = QSize(76, 42)
-        else:
-            tool_button_size = QSize(64, 42)
-        
-        self.rotate_r_btn = QPushButton()
-        self.rotate_r_btn.setIcon(QIcon(get_resource_path("resources/rotate_cw.svg")))
-        self.rotate_r_btn.setIconSize(icon_size)
-        self.rotate_r_btn.setFixedSize(tool_button_size)
-        self.rotate_r_btn.setToolTip("90° CW")
-        self.rotate_r_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.rotate_r_btn.clicked.connect(lambda: self.canvas.rotate_image(90, snap_to_largest=True))
-        right_panel.addWidget(self.rotate_r_btn)
+        stage_layout = QVBoxLayout()
+        stage_layout.setSpacing(8)
+        stage_layout.addWidget(self.create_crop_toolbar())
+        stage_layout.addWidget(self.create_inpaint_controls())
+        self.outpaint_hint = QLabel()
+        self.outpaint_hint.setObjectName("secondaryText")
+        self.outpaint_hint.setWordWrap(True)
+        self.outpaint_hint.hide()
+        stage_layout.addWidget(self.outpaint_hint)
+        stage_layout.addWidget(self.canvas, stretch=1)
+        self.create_image_info_overlay()
+        editor_layout.addLayout(stage_layout, stretch=1)
 
-        self.rotate_l_btn = QPushButton()
-        self.rotate_l_btn.setIcon(QIcon(get_resource_path("resources/rotate_ccw.svg")))
-        self.rotate_l_btn.setIconSize(icon_size)
-        self.rotate_l_btn.setFixedSize(tool_button_size)
-        self.rotate_l_btn.setToolTip("90° CCW")
-        self.rotate_l_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.rotate_l_btn.clicked.connect(lambda: self.canvas.rotate_image(-90, snap_to_largest=True))
-        right_panel.addWidget(self.rotate_l_btn)
-        
-        self.rotate_180_btn = QPushButton()
-        self.rotate_180_btn.setIcon(QIcon(get_resource_path("resources/rotate_180.svg")))
-        self.rotate_180_btn.setIconSize(icon_size)
-        self.rotate_180_btn.setFixedSize(tool_button_size)
-        self.rotate_180_btn.setToolTip("Rotate 180°")
-        self.rotate_180_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.rotate_180_btn.clicked.connect(lambda: self.canvas.rotate_image(180, snap_to_largest=True))
-        right_panel.addWidget(self.rotate_180_btn)
-        
-        right_panel.addSpacing(10)
-        
-        self.mirror_h_btn = QPushButton()
-        self.mirror_h_btn.setIcon(QIcon(get_resource_path("resources/mirror_h.svg")))
-        self.mirror_h_btn.setIconSize(icon_size)
-        self.mirror_h_btn.setFixedSize(tool_button_size)
-        self.mirror_h_btn.setToolTip("Flip Horizontal (H)")
-        self.mirror_h_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.mirror_h_btn.clicked.connect(lambda: self.canvas.mirror_image(True, False))
-        right_panel.addWidget(self.mirror_h_btn)
-        
-        self.mirror_v_btn = QPushButton()
-        self.mirror_v_btn.setIcon(QIcon(get_resource_path("resources/mirror_v.svg")))
-        self.mirror_v_btn.setIconSize(icon_size)
-        self.mirror_v_btn.setFixedSize(tool_button_size)
-        self.mirror_v_btn.setToolTip("Flip Vertical (V)")
-        self.mirror_v_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.mirror_v_btn.clicked.connect(lambda: self.canvas.mirror_image(False, True))
-        right_panel.addWidget(self.mirror_v_btn)
-        
-        right_panel.addSpacing(10)
-        
-        self.reset_btn = QPushButton("Reset")
-        self.reset_btn.setFixedSize(tool_button_size)
-        self.reset_btn.setToolTip("Reset Crop and Transforms (L)")
-        self.reset_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        reset_font = QFont(self.reset_btn.font())
-        reset_font.setPointSize(10)
-        reset_font.setBold(True)
-        self.reset_btn.setFont(reset_font)
-        self.reset_btn.clicked.connect(self.reset_current_image)
-        right_panel.addWidget(self.reset_btn)
-        
-        right_panel.addSpacing(20)
-        
-        self.skip_btn = QPushButton("Skip")
-        self.skip_btn.setFixedSize(tool_button_size)
-        self.skip_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.skip_btn.clicked.connect(self._toggle_skip_current)
-        right_panel.addWidget(self.skip_btn)
-        
-        self.remove_btn = QPushButton("Remove")
-        self.remove_btn.setFixedSize(tool_button_size)
-        self.remove_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.remove_btn.clicked.connect(self._remove_current)
-        right_panel.addWidget(self.remove_btn)
-        
-        right_panel.addStretch()
-
-        
-        # Bottom - Camera Roll
         self.camera_roll = CameraRoll()
         self.main_layout.addWidget(self.camera_roll)
-        
+
+        self.export_toolbar = self.create_export_toolbar()
+        self.main_layout.addWidget(self.export_toolbar)
+
         # Connect signals
         self.image_list.image_selected.connect(self.display_image)
         self.camera_roll.image_selected.connect(self.display_image)
         self.canvas.crop_changed.connect(self._on_crop_changed)
+        self.canvas.polygon_changed.connect(self._update_inpaint_controls)
+        self.canvas.preview_toggled.connect(self._queue_outpaint_preview)
         self.canvas.navigation_requested.connect(self.navigate)
         self.camera_roll.itemDoubleClicked.connect(self._on_camera_roll_double_clicked)
         self.camera_roll.items_reordered.connect(self._on_items_reordered)
@@ -188,10 +107,23 @@ class MainWindow(QMainWindow):
         self.all_paths = []
         self.path_to_index = {} # path -> index
         self.path_to_dims = {}  # path -> (w, h)
+        self.duplicates = {}  # entry ID -> (source path, filename)
         self.info_workers = {}  # path -> worker
         self.image_data = {} # path -> {'crop': (nx, ny, nw, nh), 'ratio': str, 'touched': bool}
         self.hidden_paths = set()
-        self._update_navigation_enabled()
+        self.inpaint_results = {}
+        self.inpaint_directory = None
+        self.inpaint_pool = QThreadPool(self)
+        self.inpaint_worker = None
+        self.inpaint_entry = None
+        self.outpaint_preview_worker = None
+        self.outpaint_previews = {}
+        self.outpaint_visible_state = None
+        self.outpaint_preview_error = None
+        self.outpaint_timer = QTimer(self)
+        self.outpaint_timer.setSingleShot(True)
+        self.outpaint_timer.timeout.connect(self._refresh_outpaint_preview)
+        self._update_workspace()
         
         # Timer for marking image as touched
         self.touch_timer = QTimer()
@@ -209,177 +141,572 @@ class MainWindow(QMainWindow):
         self._last_valid_ratio = "4:5"
 
         # Performance: Image Cache
-        self.image_cache = ImageCache(proxy_window=15)
+        self.image_cache = ImageCache()
         self.image_cache.image_ready.connect(self._on_image_cached)
+        self.image_cache.load_failed.connect(self._on_image_load_failed)
         
-        # Global Event Filter for Arrow Keys
-        from PySide6.QtWidgets import QApplication
+        # Handle file drops before child widgets and keep keyboard shortcuts global.
         QApplication.instance().installEventFilter(self)
         
-    def create_normal_toolbar(self):
+    @staticmethod
+    def _action_button(text, action, tooltip=None):
+        button = QPushButton(text)
+        button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        button.clicked.connect(action)
+        if tooltip:
+            button.setToolTip(tooltip)
+        return button
+
+    def create_empty_state(self):
+        container = QWidget()
+        layout = QVBoxLayout(container)
+        layout.setSpacing(8)
+        center = Qt.AlignmentFlag.AlignHCenter
+        title = QLabel("Add images to start")
+        title.setObjectName("emptyTitle")
+        hint = QLabel("Drop JPEG, PNG, or TIFF files here.")
+        hint.setObjectName("secondaryText")
+        load = self._action_button("Load Images", self.load_images_dialog)
+        load.setProperty("primary", True)
+
+        layout.addStretch()
+        layout.addWidget(title, alignment=center)
+        layout.addWidget(hint, alignment=center)
+        layout.addSpacing(8)
+        layout.addWidget(load, alignment=center)
+        layout.addStretch()
+        return container
+
+    def create_image_sidebar(self):
+        sidebar = QVBoxLayout()
+        sidebar.setSpacing(8)
+        header = QHBoxLayout()
+        title = QLabel("Images")
+        title.setObjectName("sectionTitle")
+        self.load_btn = self._action_button("Load Images", self.load_images_dialog)
+        header.addWidget(title)
+        header.addStretch()
+        header.addWidget(self.load_btn)
+        sidebar.addLayout(header)
+
+        self.image_list = ImageList()
+        self.image_list.setObjectName("imageList")
+        sidebar.addWidget(self.image_list, stretch=1)
+
+        self.duplicate_btn = self._action_button(
+            "Duplicate", self.duplicate_current_image, "Create another crop from this image"
+        )
+        self.skip_btn = self._action_button("Skip", self._toggle_skip_current, "Skip or include this image in export (I)")
+        self.remove_btn = self._action_button("Remove", self._remove_current, "Remove this image from the batch (Backspace)")
+        self.clear_btn = self._action_button("Clear Images", self.clear_images)
+        self.remove_btn.setProperty("quiet", True)
+        self.clear_btn.setProperty("quiet", True)
+        for buttons in ((self.duplicate_btn, self.skip_btn), (self.remove_btn, self.clear_btn)):
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            for button in buttons:
+                row.addWidget(button, stretch=1)
+            sidebar.addLayout(row)
+        return sidebar
+
+    def create_crop_toolbar(self):
         container = QWidget()
         layout = QHBoxLayout(container)
         layout.setContentsMargins(0, 0, 0, 0)
-        
-        # Load Images Action
-        self.load_btn = QPushButton("Load Images")
-        self.load_btn.setFixedSize(100, 30)
-        self.load_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.load_btn.clicked.connect(self.load_images_dialog)
-        layout.addWidget(self.load_btn)
-        
-        # Aspect Ratio Combo
+        layout.setSpacing(8)
+
+        self.tool_combo = QComboBox()
+        self.tool_combo.setAccessibleName("Editing tool")
+        for label, tool in (("Crop", "crop"), ("Inpaint Crop", "outpaint"), ("Polygon Inpaint", "polygon")):
+            self.tool_combo.addItem(label, tool)
+        self.tool_combo.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.tool_combo.currentIndexChanged.connect(self._select_editor_tool)
+        layout.addWidget(self.tool_combo)
+        layout.addSpacing(4)
+
+        ratio_label = QLabel("Ratio")
         self.aspect_combo = QComboBox()
         self.aspect_combo.addItems(self.DEFAULT_ASPECT_RATIOS + [self.CUSTOM_ASPECT_LABEL])
         self.aspect_combo.setCurrentText("4:5")
-        self.aspect_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.aspect_combo.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.aspect_combo.currentTextChanged.connect(self._on_aspect_combo_changed)
+        ratio_label.setBuddy(self.aspect_combo)
+        layout.addWidget(ratio_label)
         layout.addWidget(self.aspect_combo)
-        
-        line2 = QFrame()
-        line2.setFrameShape(QFrame.Shape.VLine)
-        line2.setFrameShadow(QFrame.Shadow.Sunken)
-        layout.addWidget(line2)
-        
-        # Downsampling UI
-        from PySide6.QtWidgets import QSpinBox, QLabel, QCheckBox
-        self.downsample_btn = QPushButton("Downsample")
-        self.downsample_btn.setObjectName("downsampleButton")
-        self.downsample_btn.setCheckable(True)
-        self.downsample_btn.setChecked(self.downsample_enabled)
-        self.downsample_btn.setFixedSize(110, 30)
-        self.downsample_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.downsample_btn.toggled.connect(self._on_downsample_toggled)
-        layout.addWidget(self.downsample_btn)
+        layout.addSpacing(8)
 
-        self.res_spin = QSpinBox()
-        self.res_spin.setRange(100, 10000)
-        self.res_spin.setValue(self.res_value)
-        self.res_spin.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.res_spin.setEnabled(self.downsample_enabled)
-        self.res_spin.valueChanged.connect(lambda v: self.settings.setValue("res_value", v))
-        layout.addWidget(self.res_spin)
+        self.transform_tools = QWidget()
+        tools = QHBoxLayout(self.transform_tools)
+        tools.setContentsMargins(0, 0, 0, 0)
+        tools.setSpacing(4)
+        for icon, label, action in (
+            ("rotate_ccw", "Rotate 90° counterclockwise", lambda: self.canvas.rotate_image(-90, snap_to_largest=True)),
+            ("rotate_cw", "Rotate 90° clockwise", lambda: self.canvas.rotate_image(90, snap_to_largest=True)),
+        ):
+            button = self._action_button("", action, label)
+            button.setAccessibleName(label)
+            button.setProperty("tool", True)
+            button.setIcon(QIcon(get_resource_path(f"resources/{icon}.svg")))
+            button.setIconSize(QSize(18, 18))
+            tools.addWidget(button)
 
-        self.res_mode_combo = QComboBox()
-        self.res_mode_combo.addItems(["Width", "Height"])
-        self.res_mode_combo.setCurrentText(self.res_mode)
-        self.res_mode_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.res_mode_combo.setEnabled(self.downsample_enabled)
-        self.res_mode_combo.currentTextChanged.connect(lambda t: self.settings.setValue("res_mode", t))
-        layout.addWidget(self.res_mode_combo)
-        
-        line3 = QFrame()
-        line3.setFrameShape(QFrame.Shape.VLine)
-        line3.setFrameShadow(QFrame.Shadow.Sunken)
-        layout.addWidget(line3)
-        
-        # Output Folder
-        self.out_btn = QPushButton("Output Folder")
-        self.out_btn.setFixedSize(110, 30)
-        self.out_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.out_btn.clicked.connect(self.set_output_folder)
-        layout.addWidget(self.out_btn)
-
-        # Export Action
-        self.process_btn = QPushButton("Export")
-        self.process_btn.setFixedSize(100, 30)
-        self.process_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.process_btn.clicked.connect(self.export_images)
-        layout.addWidget(self.process_btn)
-
-        # Arrange + Export Action
-        self.arrange_btn = QPushButton("Arrange + Export")
-        self.arrange_btn.setFixedSize(145, 30)
-        self.arrange_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.arrange_btn.clicked.connect(lambda: self.toggle_arrange_mode(True))
-        layout.addWidget(self.arrange_btn)
-        
+        transform = QPushButton("Transform")
+        transform.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        menu = QMenu(transform)
+        for icon, label, action in (
+            ("rotate_180", "Rotate 180°", lambda: self.canvas.rotate_image(180, snap_to_largest=True)),
+            ("mirror_h", "Flip horizontally", lambda: self.canvas.mirror_image(True, False)),
+            ("mirror_v", "Flip vertically", lambda: self.canvas.mirror_image(False, True)),
+        ):
+            menu.addAction(QIcon(get_resource_path(f"resources/{icon}.svg")), label).triggered.connect(action)
+        menu.addSeparator()
+        menu.addAction("Reset crop and transforms").triggered.connect(self.reset_current_image)
+        transform.setMenu(menu)
+        tools.addWidget(transform)
+        layout.addWidget(self.transform_tools)
         layout.addStretch()
-        self.toolbar_stack.addWidget(container)
+
+        self.info_btn = self._action_button(
+            "Info", self._update_image_info, "Show input dimensions, output dimensions, and scale factor"
+        )
+        self.info_btn.setCheckable(True)
+        self.info_btn.setProperty("quiet", True)
+        layout.addWidget(self.info_btn)
+
+        self.preview_btn = self._action_button("Preview", self.canvas.toggle_preview, "Toggle crop preview (Space)")
+        self.preview_btn.setCheckable(True)
+        self.preview_btn.setChecked(self.canvas.preview_mode)
+        self.canvas.preview_toggled.connect(self.preview_btn.setChecked)
+        layout.addWidget(self.preview_btn)
+        return container
+
+    def create_image_info_overlay(self):
+        viewport = self.canvas.viewport()
+        self.image_info = QFrame(viewport)
+        self.image_info.setObjectName("imageInfo")
+        self.image_info.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+        rows = QGridLayout(self.image_info)
+        rows.setContentsMargins(10, 8, 10, 8)
+        rows.setHorizontalSpacing(14)
+        rows.setVerticalSpacing(4)
+        self.input_size_label = QLabel()
+        self.output_size_label = QLabel()
+        self.scale_factor_label = QLabel()
+        self.scale_factor_label.setAccessibleDescription("Crop pixels per output pixel along the selected resize dimension")
+        for index, (name, value) in enumerate((
+            ("Input", self.input_size_label),
+            ("Output", self.output_size_label),
+            ("Scale factor", self.scale_factor_label),
+        )):
+            label = QLabel(name)
+            label.setObjectName("secondaryText")
+            value.setAlignment(Qt.AlignmentFlag.AlignRight)
+            rows.addWidget(label, index, 0)
+            rows.addWidget(value, index, 1)
+
+        self.canvas_status = QLabel()
+        self.canvas_status.setObjectName("secondaryText")
+        self.canvas_status.hide()
+        overlay = QGridLayout(viewport)
+        overlay.setContentsMargins(12, 12, 12, 12)
+        overlay.addWidget(self.image_info, 0, 0, Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
+        overlay.addWidget(self.canvas_status, 0, 0, Qt.AlignmentFlag.AlignCenter)
+        self.image_info.hide()
+
+    def _update_image_info(self):
+        entry = self.current_image_path
+        if not self.info_btn.isChecked() or entry is None or self.canvas.pixmap_item is None:
+            self.image_info.hide()
+            return
+
+        source_size = self.path_to_dims.get(self._source_path(entry))
+        if source_size is None:
+            image, full_quality = self.image_cache.get_image(self._source_path(entry))
+            if full_quality:
+                source_size = (image.width(), image.height())
+
+        self.input_size_label.setText("—" if source_size is None else f"{source_size[0]} × {source_size[1]} px")
+        output_text = scale_text = "—"
+        if source_size is not None:
+            rotation, _, _ = self.canvas.get_transform_state()
+            mode = self.res_mode_combo.currentText()
+            try:
+                (left, top, right, bottom), (width, height) = export_geometry(
+                    rotated_image_size(source_size, rotation),
+                    self.canvas.get_normalized_crop_rect(),
+                    self.downsample_btn.isChecked(),
+                    self.res_spin.value(),
+                    mode,
+                    allow_outside=self.canvas.outpaint_mode,
+                )
+            except ValueError:
+                pass
+            else:
+                output_text = f"{width} × {height} px"
+                scale = (right - left) / width if mode == "Width" else (bottom - top) / height
+                scale_text = f"{scale:.4f}".rstrip("0").rstrip(".") + "×"
+                if scale < 1:
+                    scale_text = f'<span style="color: #a62620">{scale_text}</span>'
+        self.output_size_label.setText(output_text)
+        self.scale_factor_label.setText(scale_text)
+        self.image_info.show()
+
+    def create_inpaint_controls(self):
+        self.inpaint_controls = QWidget()
+        row = QHBoxLayout(self.inpaint_controls)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
+        self.inpaint_hint = QLabel()
+        self.inpaint_hint.setObjectName("secondaryText")
+        self.inpaint_hint.setWordWrap(True)
+        row.addWidget(self.inpaint_hint, stretch=1)
+        self.inpaint_method = QComboBox()
+        self.inpaint_method.setAccessibleName("Inpainting method")
+        self.inpaint_method.addItems(["OpenCV", "LaMa"])
+        self.inpaint_method.setCurrentIndex(int(self.settings.value("inpaint_lama", False, type=bool)))
+        self.inpaint_method.setToolTip("Use LaMa to fill larger selections from the surrounding image.")
+        self.inpaint_method.currentIndexChanged.connect(
+            lambda index: self.settings.setValue("inpaint_lama", bool(index))
+        )
+        self.inpaint_method.currentIndexChanged.connect(self._update_inpaint_controls)
+        row.addWidget(self.inpaint_method)
+        self.inpaint_mode = QComboBox()
+        self.inpaint_mode.setAccessibleName("Inpainting quality")
+        self.inpaint_mode.addItems(["Fast preview", "Full size"])
+        self.inpaint_mode.setCurrentIndex(int(self.settings.value("inpaint_full_size", False, type=bool)))
+        self.inpaint_mode.setToolTip("Fast preview defers applying the fill to the full image until export.")
+        self.inpaint_mode.currentIndexChanged.connect(
+            lambda index: self.settings.setValue("inpaint_full_size", bool(index))
+        )
+        self.inpaint_mode.currentIndexChanged.connect(self._update_inpaint_controls)
+        row.addWidget(self.inpaint_mode)
+        self.inpaint_btn = self._action_button("Inpaint", self._inpaint_selection)
+        self.inpaint_btn.setProperty("primary", True)
+        row.addWidget(self.inpaint_btn)
+        return self.inpaint_controls
+
+    def _select_editor_tool(self):
+        tool = self.tool_combo.currentData()
+        if tool == "polygon":
+            self.canvas.set_polygon_mode(True)
+        else:
+            self.canvas.set_polygon_mode(False)
+            extend = tool == "outpaint"
+            if self.canvas.outpaint_mode != extend:
+                needs_fill = self.canvas.outpaint_needs_fill()
+                if self.canvas.preview_mode:
+                    self.canvas.toggle_preview()
+                self.canvas.outpaint_mode = extend
+                if needs_fill and not extend:
+                    self.canvas.reset_crop_rect()
+                self.canvas.update_fitting()
+                self.save_current_state()
+        self._update_workspace()
+        self.canvas.setFocus()
+
+    def _queue_outpaint_preview(self):
+        self.outpaint_timer.start(0)
+
+    def _outpaint_model(self):
+        path = self._configured_lama_model()
+        return path if os.path.isfile(path) and find_spec("onnxruntime") else None
+
+    def _outpaint_geometry(self):
+        return (self._render_path(self.current_image_path), self.canvas.get_normalized_crop_rect(),
+                self.canvas.get_transform_state())
+
+    def _refresh_outpaint_preview(self):
+        canvas = self.canvas
+        entry = self.current_image_path
+        show_hint = bool(entry and canvas.pixmap_item and canvas.outpaint_mode and not self.arrange_mode
+                         and not canvas.polygon_mode)
+        self.outpaint_hint.setVisible(show_hint)
+        if not show_hint:
+            return
+        if not canvas.preview_mode:
+            self.outpaint_preview_error = None
+            self.outpaint_hint.setText("Drag the crop beyond the image. Preview shows the fill.")
+            return
+        if not canvas.outpaint_needs_fill():
+            self.outpaint_hint.setText("Crop is inside the image.")
+            return
+
+        model_path = self._outpaint_model()
+        state = (*self._outpaint_geometry(), model_path)
+        if self.outpaint_visible_state == (entry, state):
+            self.outpaint_hint.setText("The previewed fill will be reused on export.")
+            return
+
+        if canvas.outpaint_preview is not None:
+            canvas.outpaint_preview = None
+            self.outpaint_visible_state = None
+            canvas.viewport().update()
+        if self.outpaint_preview_error and self.outpaint_preview_error[:2] == (entry, state):
+            self.outpaint_hint.setText(self.outpaint_preview_error[2])
+            return
+
+        self.outpaint_hint.setText(f"Extending crop with {'LaMa' if model_path else 'OpenCV'}…")
+        image, _ = self.image_cache.get_image(state[0])
+        if image is None or self.outpaint_preview_worker is not None:
+            return
+        previous = self.outpaint_previews.get(entry)
+        fill = previous[1] if previous and previous[0] == state else None
+        worker = OutpaintPreviewWorker(entry, state, image, fill)
+        self.outpaint_preview_worker = worker
+        worker.signals.finished.connect(self._on_outpaint_preview)
+        worker.signals.failed.connect(self._on_outpaint_preview_failed)
+        self.inpaint_pool.start(worker)
+
+    def _on_outpaint_preview(self, image, fill):
+        worker = self.outpaint_preview_worker
+        self.outpaint_preview_worker = None
+        if worker.entry in self.path_to_index:
+            self.outpaint_previews[worker.entry] = worker.state, fill
+        if (worker.entry is not None and worker.entry == self.current_image_path and self.canvas.outpaint_mode
+                and worker.state[:3] == self._outpaint_geometry()):
+            self.canvas.outpaint_preview = QPixmap.fromImage(image)
+            self.outpaint_visible_state = worker.entry, worker.state
+            self.canvas.viewport().update()
+        self._refresh_outpaint_preview()
+
+    def _on_outpaint_preview_failed(self, error):
+        worker = self.outpaint_preview_worker
+        self.outpaint_preview_worker = None
+        self.outpaint_preview_error = worker.entry, worker.state, error
+        self._refresh_outpaint_preview()
+
+    def _update_inpaint_controls(self):
+        busy = self.inpaint_worker is not None
+        tool = "polygon" if self.canvas.polygon_mode else "outpaint" if self.canvas.outpaint_mode else "crop"
+        with QSignalBlocker(self.tool_combo):
+            self.tool_combo.setCurrentIndex(self.tool_combo.findData(tool))
+        self.tool_combo.setEnabled(self.canvas.pixmap_item is not None and not busy)
+        self.inpaint_controls.setVisible(self.canvas.polygon_mode or busy)
+        self.inpaint_method.setEnabled(not busy)
+        self.inpaint_mode.setEnabled(not busy)
+        self.inpaint_btn.setEnabled(self.canvas.polygon_closed and not busy)
+        if busy:
+            if self.inpaint_worker.model_path:
+                hint = "Generating LaMa fill…"
+            else:
+                hint = "Preparing inpaint preview…" if self.inpaint_worker.fast_preview else "Inpainting at full resolution…"
+        elif self.canvas.polygon_closed:
+            if self.inpaint_method.currentIndex() and self.inpaint_mode.currentIndex() == 0:
+                hint = "The generated preview fill will be reused on export."
+            else:
+                hint = ("Full-resolution fill runs during export." if self.inpaint_mode.currentIndex() == 0
+                        else "The fill is applied to the full image now.")
+        else:
+            hint = "Click to place points. Click the first point or press Enter to finish."
+        self.inpaint_hint.setText(hint)
+        self._queue_outpaint_preview()
+
+    def _configured_lama_model(self):
+        data_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericDataLocation)
+        default = os.path.join(data_dir, "QuickCrop", "models", "lama_512_int8.onnx")
+        return self.settings.value("lama_model_path", default)
+
+    def _lama_model_path(self):
+        path = self._configured_lama_model()
+        if os.path.isfile(path):
+            return path
+        path, _ = QFileDialog.getOpenFileName(self, "Select the LaMa model (lama_512_int8.onnx)", "", "ONNX model (*.onnx)")
+        if path:
+            self.settings.setValue("lama_model_path", path)
+        return path
+
+    def _inpaint_selection(self):
+        if not self.canvas.polygon_closed or self.inpaint_worker is not None:
+            return
+        model_path = None
+        if self.inpaint_method.currentIndex():
+            model_path = self._lama_model_path()
+            if not model_path:
+                return
+        entry = self.current_image_path
+        try:
+            if self.inpaint_directory is None:
+                self.inpaint_directory = TemporaryDirectory(prefix="quickcrop-inpaint-", ignore_cleanup_errors=True)
+        except OSError as error:
+            QMessageBox.warning(self, "Inpainting Failed", str(error))
+            return
+        destination = os.path.join(self.inpaint_directory.name, f"{uuid4().hex}.tif")
+        fast_preview = self.inpaint_mode.currentIndex() == 0
+        preview, _ = self.image_cache.get_image(self._render_path(entry))
+        worker = InpaintWorker(
+            self._source_path(entry), self.inpaint_results.get(entry), tuple(self.canvas.polygon_points),
+            destination, fast_preview, preview if fast_preview else None, model_path,
+        )
+        self.inpaint_worker = worker
+        self.inpaint_entry = entry
+        worker.signals.finished.connect(self._on_inpaint_finished)
+        worker.signals.failed.connect(self._on_inpaint_failed)
+        self._update_workspace()
+        self.canvas.setFocus()
+        self.inpaint_pool.start(worker)
+
+    def _on_inpaint_finished(self, result):
+        entry = self.inpaint_entry
+        self.inpaint_worker = None
+        self.inpaint_entry = None
+        self.canvas.set_polygon_mode(False)
+        if entry is not None:
+            self.inpaint_results[entry] = result
+            self.camera_roll.set_source_path(entry, result.display_path)
+            self.image_cache.update_window(
+                self.path_to_index[self.current_image_path],
+                [self._render_path(path) for path in self.all_paths],
+            )
+        self._update_workspace()
+
+    def _on_inpaint_failed(self, message):
+        entry = self.inpaint_entry
+        self.inpaint_worker = None
+        self.inpaint_entry = None
+        self._update_workspace()
+        if entry is not None:
+            QMessageBox.warning(self, "Inpainting Failed", message)
+
+    def closeEvent(self, event):
+        self.inpaint_pool.waitForDone()
+        super().closeEvent(event)
 
     def create_arrange_toolbar(self):
-        from PySide6.QtWidgets import QLabel, QSpinBox, QCheckBox, QLineEdit
         container = QWidget()
         layout = QHBoxLayout(container)
         layout.setContentsMargins(0, 0, 0, 0)
-        
-        # Exit Button
-        self.exit_arrange_btn = QPushButton("Exit Arrange")
-        self.exit_arrange_btn.setFixedSize(100, 30)
-        self.exit_arrange_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.exit_arrange_btn.clicked.connect(lambda: self.toggle_arrange_mode(False))
-        layout.addWidget(self.exit_arrange_btn)
-        
-        line1 = QFrame()
-        line1.setFrameShape(QFrame.Shape.VLine)
-        line1.setFrameShadow(QFrame.Shadow.Sunken)
-        layout.addWidget(line1)
-        
-        # Grid Size
-        layout.addWidget(QLabel(" Grid Size: "))
+        layout.setSpacing(8)
+        back = self._action_button("Back to Crop", lambda: self.toggle_arrange_mode(False))
+        hint = QLabel("Drag images to reorder")
+        hint.setObjectName("secondaryText")
+        layout.addWidget(back)
+        layout.addWidget(hint)
+        layout.addStretch()
+
+        columns = QLabel("Columns")
         self.grid_size_spin = QSpinBox()
         self.grid_size_spin.setRange(1, 12)
         self.grid_size_spin.setValue(self.grid_size)
-        self.grid_size_spin.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.grid_size_spin.valueChanged.connect(self._on_grid_size_changed)
+        columns.setBuddy(self.grid_size_spin)
+        layout.addWidget(columns)
         layout.addWidget(self.grid_size_spin)
-        
-        line2 = QFrame()
-        line2.setFrameShape(QFrame.Shape.VLine)
-        line2.setFrameShadow(QFrame.Shadow.Sunken)
-        layout.addWidget(line2)
-        
-        # Rename logic
-        self.rename_btn = QPushButton("Rename")
-        self.rename_btn.setObjectName("renameButton")
-        self.rename_btn.setCheckable(True)
+        layout.addSpacing(8)
+
+        self.rename_btn = QCheckBox("Rename")
         self.rename_btn.setChecked(self.rename_enabled)
-        self.rename_btn.setFixedSize(80, 30)
-        self.rename_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.rename_btn.toggled.connect(self._on_rename_toggled)
         layout.addWidget(self.rename_btn)
-        
-        self.rename_input = QLineEdit()
-        self.rename_input.setPlaceholderText("Prefix...")
-        self.rename_input.setText(self.rename_string)
-        self.rename_input.setFixedWidth(150)
-        self.rename_input.setFixedHeight(30)
+
+        self.rename_input = QLineEdit(self.rename_string)
+        self.rename_input.setAccessibleName("Filename prefix")
+        self.rename_input.setPlaceholderText("Filename prefix")
+        self.rename_input.setFixedWidth(132)
         self.rename_input.setEnabled(self.rename_enabled)
         self.rename_input.textChanged.connect(self._on_rename_string_changed)
         layout.addWidget(self.rename_input)
-        
-        line3 = QFrame()
-        line3.setFrameShape(QFrame.Shape.VLine)
-        line3.setFrameShadow(QFrame.Shadow.Sunken)
-        layout.addWidget(line3)
-        
-        # Export Button
-        self.export_btn = QPushButton("Export")
-        self.export_btn.setObjectName("primaryExportButton")
-        self.export_btn.setFixedSize(100, 30)
-        self.export_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.export_btn.clicked.connect(self.export_images)
-        layout.addWidget(self.export_btn)
-        
+        return container
+
+    def create_export_toolbar(self):
+        container = QWidget()
+        container.setObjectName("exportToolbar")
+        layout = QHBoxLayout(container)
+        layout.setContentsMargins(0, 10, 0, 0)
+        layout.setSpacing(8)
+
+        self.downsample_btn = QCheckBox("Downsample")
+        self.downsample_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.downsample_btn.setChecked(self.downsample_enabled)
+        self.downsample_btn.toggled.connect(self._on_downsample_toggled)
+        layout.addWidget(self.downsample_btn)
+
+        self.res_mode_combo = QComboBox()
+        self.res_mode_combo.setAccessibleName("Resize dimension")
+        self.res_mode_combo.addItems(["Width", "Height"])
+        self.res_mode_combo.setCurrentText(self.res_mode)
+        self.res_mode_combo.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.res_mode_combo.setEnabled(self.downsample_enabled)
+        self.res_mode_combo.currentTextChanged.connect(lambda t: self.settings.setValue("res_mode", t))
+        self.res_mode_combo.currentTextChanged.connect(self._update_image_info)
+        layout.addWidget(self.res_mode_combo)
+
+        self.res_spin = QSpinBox()
+        self.res_spin.setAccessibleName("Target size in pixels")
+        self.res_spin.setRange(100, 10000)
+        self.res_spin.setSuffix(" px")
+        self.res_spin.setValue(self.res_value)
+        self.res_spin.setEnabled(self.downsample_enabled)
+        self.res_spin.valueChanged.connect(lambda v: self.settings.setValue("res_value", v))
+        self.res_spin.valueChanged.connect(self._update_image_info)
+        layout.addWidget(self.res_spin)
         layout.addStretch()
-        self.toolbar_stack.addWidget(container)
+
+        self.out_btn = self._action_button("Output Folder", self.set_output_folder)
+        self._update_output_folder_button()
+        layout.addWidget(self.out_btn)
+
+        self.arrange_btn = self._action_button("Arrange", lambda: self.toggle_arrange_mode(True))
+        layout.addWidget(self.arrange_btn)
+
+        self.export_new_btn = self._action_button(
+            "Export as New", lambda: self.export_images(save_as_new=True),
+            "Keep existing output files and add a numbered suffix when needed",
+        )
+        layout.addWidget(self.export_new_btn)
+        self.export_btn = self._action_button(
+            "Export", self.export_images, "Export using the current names and replace matching output files"
+        )
+        self.export_btn.setProperty("primary", True)
+        layout.addWidget(self.export_btn)
+        return container
 
     def load_images_dialog(self):
         last_dir = self.settings.value("last_input_dir", "")
-        files, _ = QFileDialog.getOpenFileNames(self, "Select Images", last_dir, "Images (*.jpg *.jpeg *.png *.tif *.tiff)")
+        patterns = " ".join(f"*{extension}" for extension in VALID_EXTENSIONS)
+        files, _ = QFileDialog.getOpenFileNames(self, "Select Images", last_dir, f"Images ({patterns})")
         if files:
-            import os
             self.settings.setValue("last_input_dir", os.path.dirname(files[0]))
             self.load_images_list(files)
+
+    def _handle_image_drop(self, event):
+        paths = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
+        if not paths:
+            return False
+
+        images = [path for path in paths if path.lower().endswith(VALID_EXTENSIONS)]
+        if event.type() == QEvent.Type.Drop:
+            images = [path for path in images if os.path.isfile(path)]
+
+        if images and event.possibleActions() & Qt.DropAction.CopyAction:
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+            if event.type() == QEvent.Type.Drop:
+                self.load_images_list(images)
+        else:
+            event.ignore()
+        return True
 
     def set_output_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "Select Output Folder", self.output_dir)
         if folder:
             self.output_dir = folder
             self.settings.setValue("output_dir", folder)
+            self._update_output_folder_button()
+
+    def _update_output_folder_button(self):
+        if self.output_dir:
+            path = os.path.normpath(self.output_dir)
+            name = os.path.basename(path) or path
+            label = self.out_btn.fontMetrics().elidedText(f"To {name}", Qt.TextElideMode.ElideRight, 120)
+            self.out_btn.setText(label)
+            self.out_btn.setToolTip(path)
+            self.out_btn.setAccessibleName(f"Change output folder from {path}")
+        else:
+            self.out_btn.setText("Output Folder")
+            self.out_btn.setToolTip("Choose where to save exported images")
 
     def load_images_list(self, images):
-        import os
         from ui.image_info_loader import ImageInfoLoader
         
         # Don't reset state if we have existing images
@@ -388,65 +715,98 @@ class MainWindow(QMainWindow):
              self.current_image_path = None
 
         # Determine which images are actually new
-        new_images = [img for img in images if img not in self.path_to_index]
+        new_images = [img for img in dict.fromkeys(images) if img not in self.path_to_index]
         if not new_images:
             return
 
-        # Start background info loading for and set up placeholder state
         for img_path in new_images:
             filename = os.path.basename(img_path)
-            
-            # Immediately add to list with "Loading..." or similar if desired
-            # But for now just add to internal tracking
             self.path_to_index[img_path] = len(self.all_paths)
             self.all_paths.append(img_path)
-            
-            # Add to UI components immediately (placeholders)
             self.image_list.add_image(filename, img_path)
-            self.camera_roll.add_image(filename, img_path) # No crop yet
-            
-            # Start background dimension fetch
+            self.camera_roll.add_image(filename, img_path, defer_thumbnail=True)
+
             info_worker = ImageInfoLoader(img_path)
-            # Keep reference to prevent GC in PySide6
             self.info_workers[img_path] = info_worker
             info_worker.signals.finished.connect(self._on_image_info_loaded)
+            info_worker.signals.error.connect(self._on_image_info_failed)
             self.camera_roll.thread_pool.start(info_worker)
             
         # Display the first of the newly added images if nothing is selected
         if not self.current_image_path:
             self.display_image(new_images[0])
-        self._update_navigation_enabled()
+        self._update_workspace()
 
     def _on_image_info_loaded(self, path, w, h):
-        from core.processor import calculate_default_crop
-        
-        # Cleanup worker reference
-        if path in self.info_workers:
-            del self.info_workers[path]
-            
+        worker = self.info_workers.get(path)
+        if worker is None or self.sender() is not worker.signals:
+            return
+        del self.info_workers[path]
+
         self.path_to_dims[path] = (w, h)
-        
-        # Calculate initial crop now that we have dimensions
-        ratio_str = self._get_active_ratio()
+        if self.current_image_path and path == self._source_path(self.current_image_path):
+            self._update_image_info()
+
+        if path == self.current_image_path and self.canvas.pixmap_item is not None:
+            self.save_current_state()
+            return
+
+        data = self.image_data.setdefault(path, {})
+        if 'crop' in data:
+            return
+
+        ratio_str = data.get('ratio', self._get_active_ratio())
         default_crop = calculate_default_crop(w, h, ratio_str)
-        
-        if path not in self.image_data:
-            self.image_data[path] = {
-                'crop': default_crop,
-                'ratio': ratio_str,
-                'touched': True # Default to touched for initial auto-crop
-            }
-        
-        # Update camera roll thumbnail with the correct default crop
-        self.camera_roll.update_thumbnail(path, default_crop, 0, False, False)
-        
-        # If this is the current image, update canvas too
-        if path == self.current_image_path:
-            self.canvas.set_aspect_ratio(ratio_str)
-            self.canvas.restore_crop_rect(default_crop)
+        data.update(crop=default_crop, ratio=ratio_str, touched=True)
+        self.camera_roll.update_thumbnail(path, default_crop)
+
+    def _on_image_info_failed(self, path, _message):
+        worker = self.info_workers.get(path)
+        if worker is not None and self.sender() is worker.signals:
+            del self.info_workers[path]
+            self.camera_roll.update_thumbnail(path)
+
+    def _source_path(self, entry):
+        return self.duplicates[entry][0] if entry in self.duplicates else entry
+
+    def _render_path(self, entry):
+        result = self.inpaint_results.get(entry)
+        return result.display_path if result else self._source_path(entry)
+
+    def _entry_filename(self, entry):
+        return self.duplicates[entry][1] if entry in self.duplicates else os.path.basename(entry)
+
+    def duplicate_current_image(self):
+        current = self.current_image_path
+        if current is None or self.canvas.pixmap_item is None:
+            return
+
+        self.save_current_state()
+        source = self._source_path(current)
+        stem, extension = os.path.splitext(os.path.basename(source))
+        existing_names = {self._entry_filename(entry).casefold() for entry in self.all_paths}
+        number = 2
+        while f"{stem}_{number}{extension}".casefold() in existing_names:
+            number += 1
+        filename = f"{stem}_{number}{extension}"
+
+        entry = uuid4().hex
+        index = self.path_to_index[current] + 1
+        self.duplicates[entry] = (source, filename)
+        data = self.image_data[current].copy()
+        self.image_data[entry] = data
+        self.all_paths.insert(index, entry)
+        self.path_to_index = {path: i for i, path in enumerate(self.all_paths)}
+        self.image_list.add_image(filename, entry, index)
+        self.camera_roll.add_image(filename, entry, source_path=source, index=index,
+                                   crop_rect=data['crop'], rotation=data['rotation'],
+                                   flip_h=data['flip_h'], flip_v=data['flip_v'], outpaint=data.get('outpaint', False))
+        self.display_image(entry)
+        if self.canvas.preview_mode:
+            self.canvas.toggle_preview()
 
     def save_current_state(self):
-        if self.current_image_path:
+        if self.current_image_path and self.canvas.pixmap_item is not None:
             norm_rect = self.canvas.get_normalized_crop_rect()
             ratio = self._get_active_ratio()
             touched = self.image_data.get(self.current_image_path, {}).get('touched', False)
@@ -459,27 +819,34 @@ class MainWindow(QMainWindow):
                 'touched': touched,
                 'rotation': rot,
                 'flip_h': fh,
-                'flip_v': fv
+                'flip_v': fv,
+                'outpaint': self.canvas.outpaint_mode,
             }
 
     def display_image(self, path):
         if self.current_image_path == path:
             return
+        self.canvas.set_polygon_mode(False)
         target_preview_mode = self.canvas.preview_mode
             
         # Save previous
         self.save_current_state()
+        if self.thumb_update_timer.isActive():
+            self.thumb_update_timer.stop()
+            self._refresh_thumbnail()
         
         self.current_image_path = path
+        self.canvas.outpaint_mode = self.image_data.get(path, {}).get('outpaint', False)
+        self.canvas.outpaint_preview = None
+        self.outpaint_visible_state = None
 
         # Sync selection in lists
         self.sync_selection(path)
         
         # Try Cache
-        cached_image, is_full = self.image_cache.get_image(path)
+        cached_image, _ = self.image_cache.get_image(self._render_path(path))
         
         if cached_image:
-            from PySide6.QtGui import QPixmap
             pixmap = QPixmap.fromImage(cached_image)
             self.canvas.load_image(pixmap)
         else:
@@ -487,7 +854,8 @@ class MainWindow(QMainWindow):
             self.canvas.clear()
         
         # Update Cache Window
-        self.image_cache.update_window(path, self.all_paths)
+        self.image_cache.update_window(self.path_to_index[path],
+                                       [self._render_path(entry) for entry in self.all_paths])
             
         # Restore state or default
         if path in self.image_data:
@@ -500,6 +868,7 @@ class MainWindow(QMainWindow):
             self.aspect_combo.blockSignals(True)
             self.aspect_combo.setCurrentText(ratio)
             self.aspect_combo.blockSignals(False)
+            self._last_valid_ratio = ratio
             
             # Force update canvas ratio immediately before restoring rect
             self.canvas.set_aspect_ratio(ratio)
@@ -510,7 +879,8 @@ class MainWindow(QMainWindow):
             fv = data.get('flip_v', False)
             self.canvas.set_transform_state(rot, fh, fv)
             
-            self.canvas.restore_crop_rect(data['crop'])
+            if 'crop' in data:
+                self.canvas.restore_crop_rect(data['crop'])
         else:
             # Default: just set aspect ratio, canvas center it by default
             try:
@@ -528,12 +898,12 @@ class MainWindow(QMainWindow):
         # Refresh thumbnail based on touched state
         if self.image_data[path].get('touched', False):
             self._refresh_thumbnail()
-        else:
+        elif path not in self.info_workers:
             data = self.image_data.get(path, {})
             rot = data.get('rotation', 0)
             fh = data.get('flip_h', False)
             fv = data.get('flip_v', False)
-            self.camera_roll.refresh_thumbnail(path, rot, fh, fv)
+            self.camera_roll.update_thumbnail(path, rotation=rot, flip_h=fh, flip_v=fv)
 
         # Start timer to mark as touched
         if not self.image_data[path].get('touched', False):
@@ -543,25 +913,30 @@ class MainWindow(QMainWindow):
         if self.canvas.preview_mode != target_preview_mode:
             self.canvas.toggle_preview()
 
-        # Sync Skip button text
-        if path in self.hidden_paths:
-            self.skip_btn.setText("Unskip")
-        else:
-            self.skip_btn.setText("Skip")
+        self._update_workspace()
 
     def update_aspect_ratio(self, text):
-        # Update components
         self.canvas.set_aspect_ratio(text)
-        self.camera_roll.set_aspect_ratio(text)
-        
-        from core.processor import calculate_default_crop
-        
-        for path in self.all_paths:
-            if path in self.path_to_dims:
-                w, h = self.path_to_dims[path]
-                
+
+        linked_entries = self.duplicates.keys() | {source for source, _ in self.duplicates.values()}
+        if self.current_image_path in linked_entries:
+            paths = [self.current_image_path]
+        else:
+            paths = [path for path in self.all_paths if path not in linked_entries]
+            self.camera_roll.set_aspect_ratio(text)
+
+        for path in paths:
+            dimensions = self.path_to_dims.get(self._source_path(path))
+            if path == self.current_image_path and self.canvas.pixmap_item is not None:
+                self.save_current_state()
+                self._refresh_thumbnail()
+                continue
+
+            data = self.image_data.setdefault(path, {})
+            data['ratio'] = text
+            if dimensions:
+                w, h = dimensions
                 # Account for rotation when calculating default crop
-                data = self.image_data.get(path, {})
                 rot = data.get('rotation', 0)
                 fh = data.get('flip_h', False)
                 fv = data.get('flip_v', False)
@@ -572,37 +947,38 @@ class MainWindow(QMainWindow):
                     calc_w, calc_h = h, w
                     
                 new_crop = calculate_default_crop(calc_w, calc_h, text)
-                
-                if path not in self.image_data:
-                    self.image_data[path] = {}
-                
-                # If this is the current image, let the canvas provide the precise crop 
-                # (it might have done extra fitting/shrinking)
-                if path == self.current_image_path:
-                    new_crop = self.canvas.get_normalized_crop_rect()
-                
-                self.image_data[path]['crop'] = new_crop
-                self.image_data[path]['ratio'] = text
-                
-                # Update thumbnail in camera roll (except if it's the current image,
-                # which will be updated by the canvas's crop_changed signal debounce)
-                if path != self.current_image_path:
-                    self.camera_roll.update_thumbnail(path, new_crop, rot, fh, fv)
-            else:
-                # If dimensions not loaded yet, ratio will be applied when info worker finishes
-                if path not in self.image_data:
-                    self.image_data[path] = {}
-                self.image_data[path]['ratio'] = text
+                data['crop'] = new_crop
+                self.camera_roll.update_thumbnail(path, new_crop, rot, fh, fv, data.get('outpaint', False))
         
     def eventFilter(self, watched, event):
-        from PySide6.QtCore import QEvent, Qt
-        
-        # Disable all custom shortcuts in Arrange Mode to avoid interference 
-        # (especially with the rename text box)
-        if hasattr(self, 'arrange_mode') and self.arrange_mode:
-            return False
+        if (
+            event.type() in (QEvent.Type.DragEnter, QEvent.Type.DragMove, QEvent.Type.Drop)
+            and isinstance(watched, QWidget)
+            and watched.window() is self
+            and self._handle_image_drop(event)
+        ):
+            return True
 
-        if event.type() == QEvent.Type.KeyPress:
+        if (
+            event.type() == QEvent.Type.KeyPress
+            and not self.arrange_mode
+            and isinstance(watched, QWidget)
+            and watched.window() is self
+            and not isinstance(watched, (QComboBox, QAbstractSpinBox, QLineEdit))
+        ):
+            if self.canvas.polygon_mode:
+                if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                    if not self.canvas.polygon_closed:
+                        self.canvas.close_polygon()
+                        return True
+                elif event.key() == Qt.Key.Key_Escape:
+                    self.canvas.set_polygon_mode(False)
+                    return True
+                elif event.key() == Qt.Key.Key_Backspace:
+                    self.canvas.remove_polygon_point()
+                    return True
+            if event.key() == Qt.Key.Key_Space and isinstance(watched, QAbstractButton):
+                return False
             if event.key() in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_J, Qt.Key.Key_K):
                 # Navigate image list
                 direction = 1
@@ -687,106 +1063,89 @@ class MainWindow(QMainWindow):
             path = item.data(100)
             self.display_image(path)
 
-    def keyPressEvent(self, event):
-        # This is now mostly a fallback as eventFilter should catch the main keys
-        super().keyPressEvent(event)
-                
-    def export_images(self):
-        # Save current first
+    def export_images(self, *, save_as_new=False):
+        entries = [entry for entry in self.all_paths if entry not in self.hidden_paths]
+        if not entries or self.inpaint_worker is not None:
+            return
         self.save_current_state()
-        
-        import os
-        from PySide6.QtWidgets import QMessageBox
-        from ui.processing_dialog import ProcessingDialog
-        
-        count = self.image_list.count()
-        if count == 0: return
 
-        # Output folder is mandatory to avoid accidental overwrites
-        out_dir = self.output_dir
-        if not out_dir:
-            QMessageBox.information(
-                self,
-                "Output Folder Required",
-                "Please select an output folder before exporting."
-            )
-            self.set_output_folder()
-            out_dir = self.output_dir
-            if not out_dir:
-                return
-            
-        if not os.path.exists(out_dir):
-            try:
-                os.makedirs(out_dir)
-            except OSError:
-                QMessageBox.critical(self, "Error", f"Could not create output directory: {out_dir}")
-                return
-        
-        # Downsampling parameters
-        downsample = self.downsample_btn.isChecked()
-        target_res = self.res_spin.value()
-        res_mode = self.res_mode_combo.currentText()
-        
-        # Collect tasks
-        tasks = []
-        visible_index = 1
-        for i in range(count):
-            item = self.image_list.item(i)
-            path = item.data(100)
-            
-            if path in self.hidden_paths:
-                continue
-
-            # Get crop data
-            if path in self.image_data and 'crop' in self.image_data[path]:
-                crop = self.image_data[path]['crop']
-            else:
-                # Use centralized helper for default
-                try:
-                    from PIL import Image, ImageOps
-                    from core.processor import calculate_default_crop
-                    with Image.open(path) as img:
-                        img = ImageOps.exif_transpose(img)
-                        w, h = img.size
-                        ratio_str = self.image_data.get(path, {}).get('ratio', self._get_active_ratio() if not self.arrange_mode else "4:5")
-                        crop = calculate_default_crop(w, h, ratio_str)
-                except Exception as e:
-                    print(f"Error calculating default crop for processing {path}: {e}")
-                    continue
-            
-            filename = os.path.basename(path)
-            
-            if self.arrange_mode and self.rename_enabled:
-                ext = os.path.splitext(filename)[1]
-                filename = f"{self.rename_string}_{visible_index:02}{ext}"
-                visible_index += 1
-                
-            out_path = os.path.join(out_dir, filename)
-            
-            # Get transform state
-            rot = self.image_data.get(path, {}).get('rotation', 0)
-            fh = self.image_data.get(path, {}).get('flip_h', False)
-            fv = self.image_data.get(path, {}).get('flip_v', False)
-            
-            tasks.append({
-                'path': path,
-                'crop': crop,
-                'out_path': out_path,
-                'rotation': rot,
-                'flip_h': fh,
-                'flip_v': fv
-            })
-
-        if not tasks:
-            QMessageBox.information(self, "No Images", "No images to process (they might all be skipped).")
+        rename = self.arrange_mode and self.rename_enabled
+        if rename and (os.path.splitdrive(self.rename_string)[0]
+                       or os.path.basename(self.rename_string) != self.rename_string):
+            QMessageBox.warning(self, "Invalid filename prefix", "Enter a filename prefix without a folder path.")
             return
 
-        # Show Processing Dialog
+        if not self.output_dir:
+            self.set_output_folder()
+            if not self.output_dir:
+                return
+        output_dir = self.output_dir
+        try:
+            os.makedirs(output_dir, exist_ok=True)
+        except OSError as error:
+            QMessageBox.critical(self, "Could not open output folder", f"{output_dir}\n{error.strerror or error}")
+            return
+
+        from ui.processing_dialog import ProcessingDialog
+
         dialog = ProcessingDialog(self)
-        dialog.start_processing(tasks, downsample, target_res, res_mode)
+        dialog.start_processing(
+            self._export_tasks(entries, output_dir, rename),
+            output_dir,
+            downsample=self.downsample_btn.isChecked(),
+            target_res=self.res_spin.value(),
+            res_mode=self.res_mode_combo.currentText(),
+            save_as_new=save_as_new,
+        )
         dialog.exec()
 
+    def _export_tasks(self, entries, output_dir, rename):
+        tasks = []
+        used_names = set()
+        entry_names = {self._entry_filename(entry).casefold() for entry in self.all_paths}
+        source_paths = {os.path.realpath(self._source_path(entry)).casefold() for entry in self.all_paths}
+        default_ratio = "4:5" if self.arrange_mode else self._get_active_ratio()
+        for index, entry in enumerate(entries, start=1):
+            stem, extension = os.path.splitext(self._entry_filename(entry))
+            if rename:
+                stem = f"{self.rename_string}_{index:02}"
+            for suffix in count(1):
+                filename = f"{stem}{extension}" if suffix == 1 else f"{stem}_{suffix}{extension}"
+                key = filename.casefold()
+                if key in used_names or (suffix > 1 and key in entry_names):
+                    continue
+                output_path = os.path.join(output_dir, filename)
+                if os.path.realpath(output_path).casefold() not in source_paths:
+                    break
+            used_names.add(key)
 
+            data = self.image_data.get(entry, {})
+            crop = data.get("crop")
+            rotation = data.get("rotation", 0)
+            flip_h = data.get("flip_h", False)
+            flip_v = data.get("flip_v", False)
+            inpaint = self.inpaint_results.get(entry)
+            outpaint = data.get("outpaint", False)
+            model_path = self._outpaint_model() if outpaint else None
+            previous = self.outpaint_previews.get(entry)
+            state = (self._render_path(entry), crop, (rotation, flip_h, flip_v), model_path)
+            fill = previous[1] if previous and previous[0] == state else None
+
+            tasks.append({
+                "source_path": self._source_path(entry),
+                "retouched_path": inpaint.full_path if inpaint else None,
+                "inpaint_polygons": inpaint.pending_polygons if inpaint else (),
+                "normalized_crop": crop,
+                "aspect_ratio": data.get("ratio", default_ratio),
+                "output_path": output_path,
+                "rotation": rotation,
+                "flip_h": flip_h,
+                "flip_v": flip_v,
+                "outpaint": outpaint,
+                "outpaint_model": model_path,
+                "outpaint_fill": fill,
+            })
+        return tasks
 
     def clear_images(self):
         self.image_list.clear()
@@ -796,31 +1155,29 @@ class MainWindow(QMainWindow):
         self.current_image_path = None
         self.all_paths = []
         self.path_to_index = {}
+        self.path_to_dims.clear()
+        self.info_workers.clear()
+        self.duplicates.clear()
+        self.inpaint_results.clear()
+        self.outpaint_previews.clear()
+        if self.outpaint_preview_worker is not None:
+            self.outpaint_preview_worker.entry = None
+        self.outpaint_preview_error = None
+        self.canvas.outpaint_mode = False
+        self.inpaint_entry = None
         self.hidden_paths = set()
         self.canvas.clear()
-        self._update_navigation_enabled()
+        self._update_workspace()
 
     def toggle_arrange_mode(self, enabled):
+        self.canvas.set_polygon_mode(False)
         self.arrange_mode = enabled
-        
+        self.camera_roll.set_grid_mode(enabled)
+        self._update_workspace()
         if enabled:
-            self.toolbar_stack.setCurrentIndex(1)
-            self.editor_container.hide()
-            self.main_layout.setStretch(1, 0)
-            self.main_layout.setStretch(2, 1)
-            self.camera_roll.set_grid_mode(True)
             self.camera_roll.set_grid_size(self.grid_size)
-        else:
-            self.toolbar_stack.setCurrentIndex(0)
-            self.editor_container.show()
-            self.main_layout.setStretch(1, 1)
-            self.main_layout.setStretch(2, 0)
-            self.camera_roll.set_grid_mode(False)
-            # Resync selection just in case
-            if self.current_image_path:
-                self.sync_selection(self.current_image_path)
-
-
+        elif self.current_image_path:
+            self.sync_selection(self.current_image_path)
 
     def _on_grid_size_changed(self, value):
         self.grid_size = value
@@ -831,21 +1188,18 @@ class MainWindow(QMainWindow):
     def _on_rename_toggled(self, checked):
         self.rename_enabled = checked
         self.settings.setValue("rename_enabled", checked)
-        if hasattr(self, 'rename_input'):
-            self.rename_input.setEnabled(checked)
+        self.rename_input.setEnabled(checked)
 
     def _on_rename_string_changed(self, text):
         self.rename_string = text
         self.settings.setValue("rename_string", text)
 
     def _on_downsample_toggled(self, checked):
-        print(f"DEBUG: Downsample toggled: {checked}")
         self.downsample_enabled = checked
         self.settings.setValue("downsample_enabled", checked)
-        if hasattr(self, 'res_spin'):
-            self.res_spin.setEnabled(checked)
-        if hasattr(self, 'res_mode_combo'):
-            self.res_mode_combo.setEnabled(checked)
+        self.res_spin.setEnabled(checked)
+        self.res_mode_combo.setEnabled(checked)
+        self._update_image_info()
 
     def _on_items_reordered(self, new_paths):
         # Update internal tracking to match new order
@@ -855,9 +1209,8 @@ class MainWindow(QMainWindow):
         # We also need to reorder the ImageList to keep them in sync
         # (Though it's hidden in arrange mode, it should be correct when we return)
         self.image_list.clear() # Simple way: clear and re-add
-        import os
         for path in self.all_paths:
-            self.image_list.add_image(os.path.basename(path), path)
+            self.image_list.add_image(self._entry_filename(path), path)
             
         # Re-apply strikeout for hidden paths
         for path in self.hidden_paths:
@@ -866,7 +1219,7 @@ class MainWindow(QMainWindow):
             font = item.font()
             font.setStrikeOut(True)
             item.setFont(font)
-            item.setForeground(Qt.GlobalColor.gray)
+            item.setForeground(self.palette().color(QPalette.ColorRole.PlaceholderText))
 
     def reset_current_image(self):
         if self.current_image_path:
@@ -907,28 +1260,18 @@ class MainWindow(QMainWindow):
             self.camera_roll.scrollToItem(item)
 
     def _on_camera_roll_double_clicked(self, item):
-        path = item.data(100)
-        self.toggle_hide(path)
-        # Update Skip button if current image changed state
-        if path == self.current_image_path:
-            self.skip_btn.setText("Unskip" if path in self.hidden_paths else "Skip")
+        self.toggle_hide(item.data(100))
 
-    def _on_image_cached(self, path, image, is_full):
+    def _on_image_cached(self, path, image, _full_quality):
         # If the newly cached image is the one we are currently trying to display, update canvas
-        if path == self.current_image_path:
-            # If we already have a full image, don't downgrade to a proxy
-            if not is_full:
-                existing_img, existing_is_full = self.image_cache.get_image(path)
-                if existing_is_full and existing_img:
-                    return
-
-            from PySide6.QtGui import QPixmap
+        if self.current_image_path and path == self._render_path(self.current_image_path):
+            self.save_current_state()
             pixmap = QPixmap.fromImage(image)
             self.canvas.load_image(pixmap)
             
             # Restore state (since display_image might have been called but skipped load_image)
-            if path in self.image_data:
-                data = self.image_data[path]
+            if self.current_image_path in self.image_data:
+                data = self.image_data[self.current_image_path]
                 ratio = data.get('ratio', self._get_active_ratio())
                 self._ensure_ratio_in_combo(ratio)
                 self.canvas.set_aspect_ratio(ratio)
@@ -944,9 +1287,6 @@ class MainWindow(QMainWindow):
                 if 'crop' in data and data.get('touched', False):
                     self.canvas.restore_crop_rect(data['crop'])
                 
-                # Update thumbnail if touched
-                if data.get('touched', False):
-                    self._refresh_thumbnail()
             else:
                 self.canvas.set_aspect_ratio(self._get_active_ratio())
 
@@ -954,6 +1294,12 @@ class MainWindow(QMainWindow):
             if self.canvas.preview_mode:
                  # Re-trigger fitting for the new image if not already handled
                  self.canvas.restore_crop_rect(self.canvas.norm_crop_rect)
+            self._refresh_thumbnail()
+            self._update_workspace()
+
+    def _on_image_load_failed(self, path):
+        if self.current_image_path and path == self._render_path(self.current_image_path):
+            self._update_workspace()
 
     def _on_crop_changed(self):
         # Mark as touched if not already
@@ -967,6 +1313,15 @@ class MainWindow(QMainWindow):
             else:
                 self.image_data[self.current_image_path]['touched'] = True
         
+        self._update_image_info()
+        if self.outpaint_visible_state is not None:
+            entry, state = self.outpaint_visible_state
+            if (not self.canvas.outpaint_mode or entry != self.current_image_path
+                    or state[:3] != self._outpaint_geometry()):
+                self.canvas.outpaint_preview = None
+                self.outpaint_visible_state = None
+        if self.canvas.outpaint_mode and self.canvas.preview_mode:
+            self._queue_outpaint_preview()
         # Debounce to avoid too many updates while dragging
         self.thumb_update_timer.start(300)
 
@@ -993,10 +1348,12 @@ class MainWindow(QMainWindow):
             self._refresh_thumbnail()
 
     def _refresh_thumbnail(self):
-        if self.current_image_path:
+        if self.current_image_path and self.canvas.pixmap_item is not None:
             norm_rect = self.canvas.get_normalized_crop_rect()
             rot, fh, fv = self.canvas.get_transform_state()
-            self.camera_roll.update_thumbnail(self.current_image_path, norm_rect, rot, fh, fv)
+            image, _ = self.image_cache.get_image(self._render_path(self.current_image_path))
+            self.camera_roll.update_thumbnail(self.current_image_path, norm_rect, rot, fh, fv,
+                                              outpaint=self.canvas.outpaint_mode, image=image)
 
     def _normalize_ratio_text(self, value):
         import math
@@ -1099,11 +1456,6 @@ class MainWindow(QMainWindow):
     def _toggle_skip_current(self):
         if self.current_image_path:
             self.toggle_hide(self.current_image_path)
-            # Update button text
-            if self.current_image_path in self.hidden_paths:
-                self.skip_btn.setText("Unskip")
-            else:
-                self.skip_btn.setText("Skip")
 
     def _remove_current(self):
         if self.current_image_path:
@@ -1128,14 +1480,14 @@ class MainWindow(QMainWindow):
                 font = item.font()
                 font.setStrikeOut(True)
                 item.setFont(font)
-                item.setForeground(Qt.GlobalColor.gray)
+                item.setForeground(self.palette().color(QPalette.ColorRole.PlaceholderText))
             else:
                 font = item.font()
                 font.setStrikeOut(False)
                 item.setFont(font)
-                item.setForeground(Qt.GlobalColor.black)
+                item.setData(Qt.ItemDataRole.ForegroundRole, None)
 
-        self._update_navigation_enabled()
+        self._update_workspace()
 
     def remove_image(self, path):
         if path not in self.path_to_index:
@@ -1164,6 +1516,14 @@ class MainWindow(QMainWindow):
             self.hidden_paths.remove(path)
         if path in self.image_data:
             del self.image_data[path]
+        self.duplicates.pop(path, None)
+        self.info_workers.pop(path, None)
+        self.inpaint_results.pop(path, None)
+        self.outpaint_previews.pop(path, None)
+        if self.outpaint_preview_worker is not None and self.outpaint_preview_worker.entry == path:
+            self.outpaint_preview_worker.entry = None
+        if path == self.inpaint_entry:
+            self.inpaint_entry = None
             
         # Rebuild path_to_index
         self.path_to_index = {p: i for i, p in enumerate(self.all_paths)}
@@ -1179,8 +1539,42 @@ class MainWindow(QMainWindow):
         # Sync selection if we moved to next
         if self.current_image_path:
             self.sync_selection(self.current_image_path)
-        self._update_navigation_enabled()
+        self._update_workspace()
 
-    def _update_navigation_enabled(self):
+    def _update_workspace(self):
+        has_images = bool(self.all_paths)
+        has_image = self.canvas.pixmap_item is not None
         visible = sum(1 for path in self.all_paths if path not in self.hidden_paths)
+        show_editor = has_images and not self.arrange_mode
+        entering_editor = show_editor and self.editor_container.isHidden()
+        self.empty_state.setVisible(not has_images)
+        self.editor_container.setVisible(show_editor)
+        self.arrange_toolbar.setVisible(has_images and self.arrange_mode)
+        self.camera_roll.setVisible(has_images)
+        self.main_layout.setStretchFactor(self.camera_roll, int(self.arrange_mode))
+        self.export_toolbar.setVisible(has_images)
+        self.arrange_btn.setVisible(not self.arrange_mode)
+        can_export = visible > 0 and self.inpaint_worker is None
+        self.arrange_btn.setEnabled(can_export)
+        self.export_new_btn.setEnabled(can_export)
+        self.export_btn.setEnabled(can_export)
+        self.export_btn.setText(f"Export ({visible})")
+        images = "image" if visible == 1 else "images"
+        self.export_new_btn.setAccessibleName(f"Export {visible} {images} as new files")
+
         self.canvas.set_navigation_enabled(visible > 1)
+        self.transform_tools.setEnabled(has_image)
+        self.preview_btn.setEnabled(has_image)
+        self.preview_btn.setChecked(self.canvas.preview_mode)
+        self.info_btn.setEnabled(has_image)
+        self._update_image_info()
+        self.canvas_status.setVisible(show_editor and not has_image)
+        if show_editor and not has_image:
+            error = self.image_cache.errors.get(self._render_path(self.current_image_path))
+            self.canvas_status.setText("Couldn’t open this image" if error else "Loading image…")
+            self.canvas_status.setToolTip(error or "")
+        self.duplicate_btn.setEnabled(has_image)
+        self.skip_btn.setText("Unskip" if self.current_image_path in self.hidden_paths else "Skip")
+        self._update_inpaint_controls()
+        if entering_editor:
+            self.canvas.setFocus()

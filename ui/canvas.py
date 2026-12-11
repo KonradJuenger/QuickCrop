@@ -1,13 +1,14 @@
 import math
 
 from PySide6.QtCore import Qt, QRectF, QPoint, QPointF, QSize, Signal, QTimer
-from PySide6.QtGui import QPainter, QColor, QPen, QBrush, QPainterPath, QTransform
+from PySide6.QtGui import QPainter, QColor, QPen, QBrush, QPainterPath, QPolygonF, QTransform
 from PySide6.QtWidgets import QGraphicsView, QGraphicsScene, QGraphicsPixmapItem, QFrame
 
 class Canvas(QGraphicsView):
     crop_changed = Signal()
     preview_toggled = Signal(bool)
     navigation_requested = Signal(int)  # -1 for prev, 1 for next
+    polygon_changed = Signal()
     
     def __init__(self):
         super().__init__()
@@ -25,10 +26,7 @@ class Canvas(QGraphicsView):
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.NoAnchor)
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.NoAnchor)
         
-        # White background
-        self.setBackgroundBrush(QBrush(Qt.GlobalColor.white))
-        self.setStyleSheet("background-color: white; border: none;")
-        self.scene.setBackgroundBrush(QBrush(Qt.GlobalColor.white))
+        self.setBackgroundBrush(QBrush(QColor("#eaeaea")))
         
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         
@@ -52,8 +50,14 @@ class Canvas(QGraphicsView):
         self.handle_size = 12
         
         self.preview_mode = True
+        self.outpaint_mode = False
+        self.outpaint_preview = None
         self.scene_crop_rect_for_preview = QRectF()
         self.navigation_enabled = False
+        self.polygon_mode = False
+        self.polygon_points = []
+        self.polygon_closed = False
+        self.polygon_hover = None
         
         # Hover navigation indicators
         self.hover_side = None  # None, "LEFT", "RIGHT"
@@ -128,6 +132,8 @@ class Canvas(QGraphicsView):
         self.viewport().update()
 
     def clear(self):
+        self.set_polygon_mode(False)
+        self.outpaint_preview = None
         self.scene.clear()
         self.pixmap_item = None
         self.preview_mode = False
@@ -187,21 +193,43 @@ class Canvas(QGraphicsView):
             return
             
         if self.preview_mode:
-            img_scene_rect = self.pixmap_item.sceneBoundingRect()
-            nx, ny, nw, nh = self.norm_crop_rect
-            self.scene_crop_rect_for_preview = QRectF(
-                img_scene_rect.x() + nx * img_scene_rect.width(),
-                img_scene_rect.y() + ny * img_scene_rect.height(),
-                nw * img_scene_rect.width(),
-                nh * img_scene_rect.height()
-            )
+            self.scene_crop_rect_for_preview = self._crop_in_scene()
             self._fit_to_viewport(self.scene_crop_rect_for_preview)
         else:
-            self._fit_to_viewport()
+            if self.outpaint_mode:
+                image = self.pixmap_item.sceneBoundingRect()
+                room = image.united(self._crop_in_scene())
+                dx, dy = image.width() * 0.18, image.height() * 0.18
+                self._fit_to_viewport(room.adjusted(-dx, -dy, dx, dy))
+            else:
+                self._fit_to_viewport()
             # Force viewport transform update before syncing crop
             self.sync_crop_to_viewport()
         
         self.viewport().update()
+
+    def _crop_in_scene(self):
+        bounds = self.pixmap_item.sceneBoundingRect()
+        nx, ny, nw, nh = self.norm_crop_rect
+        return QRectF(bounds.x() + nx * bounds.width(), bounds.y() + ny * bounds.height(),
+                      nw * bounds.width(), nh * bounds.height())
+
+    def outpaint_needs_fill(self):
+        if not self.outpaint_mode or not self.pixmap_item:
+            return False
+        image_path = QPainterPath()
+        image_path.addPolygon(self.pixmap_item.mapToScene(self.pixmap_item.boundingRect()))
+        return not image_path.contains(self._crop_in_scene().adjusted(0.01, 0.01, -0.01, -0.01))
+
+    def _draw_outpaint_area(self, painter, rect):
+        if not self.outpaint_mode:
+            return
+        crop = QPainterPath()
+        crop.addRect(rect)
+        image_path = QPainterPath()
+        outline = self.pixmap_item.mapToScene(self.pixmap_item.boundingRect())
+        image_path.addPolygon(QPolygonF(self.mapFromScene(outline)))
+        painter.fillPath(crop.subtracted(image_path), QBrush(QColor("#9a9a9a"), Qt.BrushStyle.BDiagPattern))
 
     # ---- State Synchronization ----
     def sync_crop_to_viewport(self):
@@ -306,6 +334,9 @@ class Canvas(QGraphicsView):
         super().paintEvent(event)
 
     def drawForeground(self, painter, rect):
+        if self.pixmap_item is None:
+            return
+
         vp = QRectF(self.viewport().rect())
         painter.save()
         painter.resetTransform()
@@ -318,8 +349,8 @@ class Canvas(QGraphicsView):
             crop_poly = self.mapFromScene(self.scene_crop_rect_for_preview)
             crop_vp = QRectF(crop_poly.boundingRect())
             
-            # Paint 4 white rectangles around the crop (with tiny overlap to prevent peeking)
-            painter.setBrush(Qt.GlobalColor.white)
+            # Cover the area outside the crop, with a small overlap at its edges.
+            painter.setBrush(self.backgroundBrush())
             painter.setPen(Qt.PenStyle.NoPen)
             eps = 0.5
             # Top
@@ -330,13 +361,22 @@ class Canvas(QGraphicsView):
             painter.drawRect(QRectF(vp.left(), crop_vp.top(), (crop_vp.left() - vp.left()) + eps, crop_vp.height()))
             # Right
             painter.drawRect(QRectF(crop_vp.right() - eps, crop_vp.top(), (vp.right() - crop_vp.right()) + eps, crop_vp.height()))
-            
+            if self.outpaint_mode and self.outpaint_preview is not None:
+                painter.drawPixmap(crop_vp, self.outpaint_preview, QRectF(self.outpaint_preview.rect()))
+            else:
+                self._draw_outpaint_area(painter, crop_vp)
+
             painter.restore()
             self._draw_nav_indicators(painter, vp)
             return
 
         # Edit mode: dark overlay with crop cutout
         # Paint 4 dark rectangles around the crop rect (avoids subpixel gap issues)
+        painter.save()
+        image_outline = self.pixmap_item.mapToScene(self.pixmap_item.boundingRect())
+        clip = QPainterPath()
+        clip.addPolygon(QPolygonF(self.mapFromScene(image_outline)))
+        painter.setClipPath(clip, Qt.ClipOperation.IntersectClip)
         painter.setBrush(self.overlay_color)
         painter.setPen(Qt.PenStyle.NoPen)
         cr = self.crop_rect
@@ -348,11 +388,18 @@ class Canvas(QGraphicsView):
         painter.drawRect(QRectF(vp.left(), cr.top(), cr.left() - vp.left(), cr.height()))
         # Right
         painter.drawRect(QRectF(cr.right(), cr.top(), vp.right() - cr.right(), cr.height()))
+        painter.restore()
         
+        self._draw_outpaint_area(painter, self.crop_rect)
         # Crop border
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(Qt.GlobalColor.white, 1, Qt.PenStyle.SolidLine))
         painter.drawRect(self.crop_rect)
+
+        if self.polygon_mode:
+            self._draw_polygon(painter)
+            painter.restore()
+            return
         
         # Handles
         for align, h_rect in self.handles.items():
@@ -387,6 +434,8 @@ class Canvas(QGraphicsView):
         self._draw_nav_indicators(painter, vp)
 
     def _draw_nav_indicators(self, painter, vp):
+        if self.outpaint_mode and not self.preview_mode:
+            return
         if not self.navigation_enabled:
             return
         if not self.hover_side:
@@ -449,6 +498,8 @@ class Canvas(QGraphicsView):
         self.viewport().update()
     
     def _try_navigation_click(self, pos):
+        if self.outpaint_mode and not self.preview_mode:
+            return False
         if not self.navigation_enabled:
             return False
         viewport_width = self.viewport().width()
@@ -497,7 +548,7 @@ class Canvas(QGraphicsView):
         self._update_scene_rect()
         
         # Fit / shrink crop to remain inside the rotated image.
-        if snap_to_largest:
+        if snap_to_largest or (self.outpaint_mode and not self._is_crop_valid(self.crop_rect)):
             self.reset_crop_rect()
         else:
             self._shrink_crop_to_fit()
@@ -518,7 +569,7 @@ class Canvas(QGraphicsView):
         This can both *shrink* (if the crop overflows) and *grow back* (if the
         pre-drag crop size would now fit, e.g. when rotating back toward 0°).
         """
-        if not self.pixmap_item:
+        if not self.pixmap_item or self.outpaint_mode:
             return
         
         center = self.crop_rect.center()
@@ -653,9 +704,11 @@ class Canvas(QGraphicsView):
         
         self._update_scene_rect()
         self.viewport().update()
+        self.crop_changed.emit()
 
     # ---- Preview toggle ----
     def toggle_preview(self):
+        self.set_polygon_mode(False)
         if not self.pixmap_item:
             self.preview_mode = not self.preview_mode
             self.preview_toggled.emit(self.preview_mode)
@@ -674,8 +727,92 @@ class Canvas(QGraphicsView):
         self.update_fitting()
         self.crop_changed.emit()
 
+    def set_polygon_mode(self, enabled):
+        if enabled == self.polygon_mode:
+            return
+        if enabled:
+            if not self.pixmap_item:
+                return
+            if self.preview_mode:
+                self.toggle_preview()
+            self._hover_timer.stop()
+            self.hover_side = None
+            self._potential_hover = None
+            self.setCursor(Qt.CursorShape.CrossCursor)
+        else:
+            self.unsetCursor()
+        self.polygon_mode = enabled
+        self.polygon_points.clear()
+        self.polygon_closed = False
+        self.polygon_hover = None
+        self.viewport().update()
+        self.polygon_changed.emit()
+
+    def close_polygon(self):
+        if self.polygon_closed or len(set(self.polygon_points)) < 3:
+            return
+        self.polygon_closed = True
+        self.polygon_hover = None
+        self.viewport().update()
+        self.polygon_changed.emit()
+
+    def remove_polygon_point(self):
+        if self.polygon_points:
+            self.polygon_points.pop()
+            self.polygon_closed = False
+            self.viewport().update()
+            self.polygon_changed.emit()
+
+    def _polygon_view_point(self, point):
+        bounds = self.pixmap_item.boundingRect()
+        local = QPointF(point[0] * bounds.width(), point[1] * bounds.height())
+        return self.viewportTransform().map(self.pixmap_item.mapToScene(local))
+
+    def _add_polygon_point(self, position):
+        if self.polygon_closed:
+            return
+        if len(self.polygon_points) >= 3:
+            start = self._polygon_view_point(self.polygon_points[0])
+            if (start - position).manhattanLength() <= 12:
+                self.close_polygon()
+                return
+
+        inverse, _ = self.viewportTransform().inverted()
+        point = self.pixmap_item.mapFromScene(inverse.map(position))
+        bounds = self.pixmap_item.boundingRect()
+        if bounds.contains(point):
+            vertex = (point.x() / bounds.width(), point.y() / bounds.height())
+            if vertex not in self.polygon_points:
+                self.polygon_points.append(vertex)
+                self.viewport().update()
+                self.polygon_changed.emit()
+
+    def _draw_polygon(self, painter):
+        if not self.polygon_points:
+            return
+        vertices = QPolygonF([self._polygon_view_point(point) for point in self.polygon_points])
+        outline = QPainterPath()
+        outline.addPolygon(vertices)
+        if self.polygon_closed:
+            outline.closeSubpath()
+            painter.fillPath(outline, QColor(255, 255, 255, 55))
+        elif self.polygon_hover is not None:
+            outline.lineTo(self.polygon_hover)
+
+        for color, width in ((Qt.GlobalColor.black, 3), (Qt.GlobalColor.white, 1)):
+            painter.setPen(QPen(color, width))
+            painter.drawPath(outline)
+        painter.setBrush(Qt.GlobalColor.white)
+        painter.setPen(QPen(Qt.GlobalColor.black, 1))
+        for index, point in enumerate(vertices):
+            radius = 5 if index == 0 else 3
+            painter.drawEllipse(point, radius, radius)
+
     # ---- Mouse interaction: crop rect only ----
     def mouseDoubleClickEvent(self, event):
+        if self.polygon_mode:
+            event.accept()
+            return
         if event.button() == Qt.MouseButton.LeftButton:
             # Only toggle if clicking inside the crop area
             pos_f = event.pos().toPointF()
@@ -701,6 +838,11 @@ class Canvas(QGraphicsView):
 
     def mousePressEvent(self, event):
         if not self.pixmap_item:
+            return
+        if self.polygon_mode:
+            if event.button() == Qt.MouseButton.LeftButton:
+                self._add_polygon_point(event.position())
+            event.accept()
             return
         
         if event.button() == Qt.MouseButton.LeftButton:
@@ -763,6 +905,12 @@ class Canvas(QGraphicsView):
             super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
+        if self.polygon_mode:
+            if not self.polygon_closed:
+                self.polygon_hover = event.position()
+                self.viewport().update()
+            event.accept()
+            return
         pos = event.pos()
         pos_f = pos.toPointF()
 
@@ -796,11 +944,9 @@ class Canvas(QGraphicsView):
         
         if self.interaction_mode == "RESIZE":
             self.resize_crop(pos)
-            self.sync_crop_from_viewport()
             self.viewport().update()
         elif self.interaction_mode == "MOVE_CROP":
             self._move_crop(pos)
-            self.sync_crop_from_viewport()
             self.viewport().update()
         elif self.interaction_mode == "ROTATE":
             # Calculate angles in stable SCENE coordinates
@@ -846,18 +992,23 @@ class Canvas(QGraphicsView):
         self.last_mouse_pos = pos
 
     def mouseReleaseEvent(self, event):
+        if self.polygon_mode:
+            event.accept()
+            return
         if self.preview_mode:
             return
         was_rotating = self.interaction_mode == "ROTATE"
+        refit_extension = self.outpaint_mode and self.interaction_mode in ("RESIZE", "MOVE_CROP")
         self.interaction_mode = "NONE"
         self.active_handle = None
         # Clear drag-local rotation state
         self._rotation_pivot_local = None
         self._rotation_pre_drag_crop_w = None
-        if was_rotating and self.pixmap_item:
+        if (was_rotating or refit_extension) and self.pixmap_item:
             # Refit once at drag end (instead of every frame) to keep interaction stable.
             self.update_fitting()
-            self.sync_crop_from_viewport()
+            if was_rotating:
+                self.sync_crop_from_viewport()
             self._update_handles()
             self.crop_changed.emit()
         self.setCursor(Qt.CursorShape.ArrowCursor)
@@ -874,6 +1025,10 @@ class Canvas(QGraphicsView):
         img_poly_s = self.pixmap_item.mapToScene(self.pixmap_item.boundingRect())
         path = QPainterPath()
         path.addPolygon(img_poly_s)
+
+        if self.outpaint_mode:
+            viewport_to_scene = self.viewportTransform().inverted()[0]
+            return path.intersects(viewport_to_scene.mapRect(rect_vp))
         
         # Add a tiny 0.1 pixel buffer to the image path to handle float precision near 90/180/270
         # Actually, let's just use the path as is but ensure points are mapped correctly
@@ -929,6 +1084,8 @@ class Canvas(QGraphicsView):
 
     def _is_handle_colliding(self, align):
         """Corner is colliding if both outward axis probes are blocked."""
+        if self.outpaint_mode:
+            return False
         probe = self._get_corner_probe_data(align)
         if probe is None:
             return False
@@ -971,6 +1128,7 @@ class Canvas(QGraphicsView):
                     self.crop_rect = rect_y
         
         self._update_handles()
+        self.sync_crop_from_viewport()
         self.crop_changed.emit()
 
     # ---- Crop resize ----
@@ -1036,6 +1194,7 @@ class Canvas(QGraphicsView):
             self.crop_rect = QRectF(fixed, QPointF(final_x, final_y)).normalized()
         
         self._update_handles()
+        self.sync_crop_from_viewport()
         self.crop_changed.emit()
 
     # ---- Resize event: re-fit when window resizes ----
@@ -1045,6 +1204,9 @@ class Canvas(QGraphicsView):
         self.crop_changed.emit()
 
     def leaveEvent(self, event):
+        if self.polygon_hover is not None:
+            self.polygon_hover = None
+            self.viewport().update()
         self._hover_timer.stop()
         self._potential_hover = None
         if self.hover_side:

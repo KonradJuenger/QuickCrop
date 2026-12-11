@@ -1,139 +1,178 @@
-from PySide6.QtWidgets import (QDialog, QVBoxLayout, QProgressBar, QLabel,
-                             QPushButton, QHBoxLayout)
-from PySide6.QtCore import Qt, Signal, QThread
-from PySide6.QtGui import QDesktopServices
-from PySide6.QtCore import QUrl
 import os
-from core.processor import process_image
+
+from PySide6.QtCore import Qt, QThread, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QTextCursor
+from PySide6.QtWidgets import (
+    QDialog, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QVBoxLayout,
+)
+
+from core.processor import export_image
+
 
 class ProcessingWorker(QThread):
-    progress = Signal(int, str)  # current index, filename
-    finished = Signal(int, str)  # total processed, output directory
-    error = Signal(str)          # error message
+    file_started = Signal(str)
+    file_finished = Signal(str, str)
 
-    def __init__(self, tasks, downsample, target_res, res_mode):
+    def __init__(self, tasks, options):
         super().__init__()
         self.tasks = tasks
-        self.downsample = downsample
-        self.target_res = target_res
-        self.res_mode = res_mode
-        self._is_cancelled = False
-
-    def cancel(self):
-        self._is_cancelled = True
+        self.options = options
 
     def run(self):
-        processed_count = 0
-        output_dir = ""
-        
-        for i, task in enumerate(self.tasks):
-            if self._is_cancelled:
+        reserved_names = {os.path.basename(task["output_path"]).casefold() for task in self.tasks}
+        for task in self.tasks:
+            if self.isInterruptionRequested():
                 break
-                
-            path = task['path']
-            crop = task['crop']
-            out_path = task['out_path']
-            rot = task.get('rotation', 0)
-            fh = task.get('flip_h', False)
-            fv = task.get('flip_v', False)
-            
-            filename = os.path.basename(path)
-            self.progress.emit(i, filename)
-            
-            success = process_image(path, crop, out_path, 
-                                   downsample=self.downsample, 
-                                   target_res=self.target_res, 
-                                   res_mode=self.res_mode,
-                                   rotation=rot, flip_h=fh, flip_v=fv)
-            
-            if success:
-                processed_count += 1
-                output_dir = os.path.dirname(out_path)
-            
-        if not self._is_cancelled:
-            self.finished.emit(processed_count, output_dir)
+
+            filename = os.path.basename(task["output_path"])
+            self.file_started.emit(filename)
+            try:
+                export_image(**task, **self.options, reserved_names=reserved_names)
+            except Exception as error:
+                reason = error.strerror if isinstance(error, OSError) and error.strerror else str(error)
+                self.file_finished.emit(filename, reason or type(error).__name__)
+            else:
+                self.file_finished.emit(filename, "")
+
 
 class ProcessingDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Processing Images")
-        self.setFixedSize(520, 220)
+        self.setWindowTitle("Export Images")
+        self.setMinimumWidth(420)
+        self.resize(500, 180)
         self.setModal(True)
-        # Prevent closing with X during processing
-        self.setWindowFlags(self.windowFlags() & ~Qt.WindowType.WindowCloseButtonHint)
+        self.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, False)
+
+        self.worker = None
+        self.output_dir = ""
+        self.exported = 0
+        self.failures = 0
+        self.stopping = False
 
         layout = QVBoxLayout(self)
-        
-        self.label = QLabel("Starting...")
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(8)
+
+        self.label = QLabel("Preparing export…")
+        self.label.setTextFormat(Qt.TextFormat.PlainText)
+        self.label.setWordWrap(True)
+        title_font = self.label.font()
+        title_font.setBold(True)
+        self.label.setFont(title_font)
         layout.addWidget(self.label)
-        
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setTextVisible(True)
-        layout.addWidget(self.progress_bar)
-        
-        self.status_label = QLabel("")
-        self.status_label.setWordWrap(True)
+
+        self.status_label = QLabel()
         layout.addWidget(self.status_label)
-        
-        self.btn_layout = QHBoxLayout()
-        layout.addLayout(self.btn_layout)
-        
+
+        self.destination = QLabel()
+        self.destination.setTextFormat(Qt.TextFormat.PlainText)
+        self.destination.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.destination.setWordWrap(True)
+        layout.addWidget(self.destination)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setAccessibleName("Export progress")
+        self.progress_bar.setTextVisible(False)
+        layout.addWidget(self.progress_bar)
+
+        self.failure_details = QPlainTextEdit()
+        self.failure_details.setAccessibleName("Failed files and reasons")
+        self.failure_details.setReadOnly(True)
+        self.failure_details.setMaximumHeight(140)
+        self.failure_details.hide()
+        layout.addWidget(self.failure_details)
+        layout.addStretch()
+
+        buttons = QHBoxLayout()
+        layout.addLayout(buttons)
+
+        self.website_btn = QPushButton("Visit JÜNGERKÜHN")
+        self.website_btn.setProperty("quiet", True)
+        self.website_btn.hide()
+        self.website_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl("https://juengerkuehn.com/")))
+        buttons.addWidget(self.website_btn)
+        buttons.addStretch()
+
         self.cancel_btn = QPushButton("Cancel")
         self.cancel_btn.clicked.connect(self.reject)
-        self.btn_layout.addWidget(self.cancel_btn)
+        buttons.addWidget(self.cancel_btn)
 
-        self.instagram_btn = QPushButton("Take a look")
-        self.instagram_btn.setFixedHeight(24)
-        self.instagram_btn.hide()
-        self.instagram_btn.clicked.connect(
-            lambda: QDesktopServices.openUrl(QUrl("https://www.instagram.com/juengerkuehn/"))
-        )
-        self.btn_layout.addWidget(self.instagram_btn)
-        
         self.close_btn = QPushButton("Close")
         self.close_btn.clicked.connect(self.accept)
         self.close_btn.setEnabled(False)
         self.close_btn.hide()
-        self.btn_layout.addWidget(self.close_btn)
-        
-        self.worker = None
+        buttons.addWidget(self.close_btn)
 
-    def start_processing(self, tasks, downsample, target_res, res_mode):
-        self.progress_bar.setMaximum(len(tasks))
+        self.open_folder_btn = QPushButton("Open output folder")
+        self.open_folder_btn.setProperty("primary", True)
+        self.open_folder_btn.hide()
+        self.open_folder_btn.clicked.connect(self.open_output_folder)
+        buttons.addWidget(self.open_folder_btn)
+
+    def start_processing(self, tasks, output_dir, **options):
+        self.output_dir = output_dir
+        self.destination.setText(os.path.normpath(output_dir))
+        self.progress_bar.setRange(0, len(tasks))
         self.progress_bar.setValue(0)
-        
-        self.worker = ProcessingWorker(tasks, downsample, target_res, res_mode)
-        self.worker.progress.connect(self.update_progress)
-        self.worker.finished.connect(self.on_finished)
-        self.worker.error.connect(self.on_error)
+        self._update_count()
+
+        self.worker = ProcessingWorker(tasks, options)
+        self.worker.file_started.connect(self._on_file_started)
+        self.worker.file_finished.connect(self._on_file_finished)
+        self.worker.finished.connect(self._on_finished)
         self.worker.start()
 
-    def update_progress(self, index, filename):
-        self.progress_bar.setValue(index + 1)
-        self.label.setText(f"Processing: {filename}")
-        self.status_label.setText(f"Image {index + 1} of {self.progress_bar.maximum()}")
+    def _on_file_started(self, filename):
+        if not self.stopping:
+            self.label.setText(f"Exporting {filename}")
 
-    def on_finished(self, count, out_dir):
-        self.label.setText("Processing Complete!")
-        self.status_label.setText(
-            f"Processed {count} images to:\n{out_dir}\n\n"
-            "Thanks for using QuickCrop. We also design objects and explore digital craft: @juengerkuehn"
-        )
+    def _on_file_finished(self, filename, reason):
+        if reason:
+            self.failures += 1
+            self.failure_details.appendPlainText(f"{filename}\n{reason}\n")
+        else:
+            self.exported += 1
+        self.progress_bar.setValue(self.exported + self.failures)
+        self._update_count()
+
+    def _update_count(self):
+        total = self.progress_bar.maximum()
+        summary = f"{self.exported} of {total} exported"
+        if self.failures:
+            summary += f" · {self.failures} failed"
+        self.status_label.setText(summary)
+
+    def _on_finished(self):
+        remaining = self.progress_bar.maximum() - self.progress_bar.value()
+        if remaining:
+            self.label.setText("Export stopped")
+            self.status_label.setText(f"{self.status_label.text()} · {remaining} remaining")
+        elif self.failures:
+            self.label.setText("Export finished with errors" if self.exported else "Export failed")
+        else:
+            self.label.setText("Export complete")
+
+        self.progress_bar.hide()
+        self.failure_details.setVisible(bool(self.failures))
+        self.failure_details.moveCursor(QTextCursor.MoveOperation.Start)
         self.cancel_btn.hide()
-        self.instagram_btn.show()
         self.close_btn.show()
         self.close_btn.setEnabled(True)
-        # Enable X button again if needed, or just let them use Close button
-        # self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowCloseButtonHint)
-        # self.show() # To apply flags change
+        self.close_btn.setFocus()
+        self.open_folder_btn.setVisible(bool(self.exported))
+        self.website_btn.setVisible(bool(self.exported))
+        self.adjustSize()
 
-    def on_error(self, message):
-        self.label.setText("Error during processing")
-        self.status_label.setText(message)
-        self.cancel_btn.setText("Close")
-        
+    def open_output_folder(self):
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.abspath(self.output_dir))):
+            QMessageBox.warning(self, "Could not open output folder", self.output_dir)
+
     def reject(self):
-        if self.worker and self.worker.isRunning():
-            self.worker.cancel()
-            self.worker.wait()
+        if self.worker and not self.close_btn.isEnabled():
+            self.stopping = True
+            self.worker.requestInterruption()
+            self.cancel_btn.setEnabled(False)
+            self.label.setText("Stopping after the current file…")
+            return
         super().reject()

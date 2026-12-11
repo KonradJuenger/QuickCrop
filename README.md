@@ -21,12 +21,24 @@ QuickCrop is currently in pre-release beta. Features and behavior may change, an
 
 ## Usage
 
-1. Click **Load Images** and select one or more files (`.jpg`, `.jpeg`, `.png`, `.tif`, `.tiff`).
+1. Drag one or more images into the QuickCrop window, or click **Load Images** to select them. Supported formats are JPEG, PNG, and TIFF.
 2. Navigate with `Left` / `Right` (or `J` / `K`), by clicking items in the list/camera roll, or by clicking near the left/right edge of the large preview.
 3. Press `Space` (or double-click inside the crop area) to switch between **Edit** and **Preview**. In Edit mode, move/resize the crop, rotate, mirror, or skip images (`Up` / `I`, **Skip**, or double-click in camera roll).
-4. Set **Output Folder** (required), then export:
-   - **Export**: exports all non-skipped images.
-   - **Arrange + Export**: reorder by drag-and-drop, optionally enable **Rename**, then click **Export**.
+4. To make another crop of the selected image, click **Duplicate** below the image list. QuickCrop copies the crop and transforms, then selects the new entry. Each duplicate starts with the original pixels and can be inpainted independently. With the original filenames, duplicates get a numbered suffix such as `photo_2.jpg`.
+5. To inpaint, choose **Polygon Inpaint** from the editing tool menu, mark an area, and close the selection. Choose **OpenCV** for small repairs or **LaMa** for larger selections. **Fast preview** defers applying the fill to the full image until export. LaMa reuses its generated preview fill when you export.
+6. To extend a crop, choose **Inpaint Crop** from the editing tool menu and drag the crop beyond the image edges. **Preview** generates the fill, and export reuses that fill for the same crop. QuickCrop uses LaMa when it is available and OpenCV otherwise.
+7. Set **Output Folder** (required), then export:
+   - **Export** saves all non-skipped images and replaces matching files in the output folder.
+   - **Export as New** keeps existing files and adds a numbered suffix when the name is taken.
+   - **Arrange** lets you reorder by drag-and-drop and optionally enable **Rename** before using either export action.
+   - **Open output folder** opens the destination from the completion dialog.
+   - The export dialog counts finished files, lists any failures, and lets you stop the batch after the current file.
+
+## Optional LaMa inpainting
+
+Start QuickCrop with `uv run --extra lama python main.py` to install the local ONNX runtime. Download the [512-pixel LaMa model](https://huggingface.co/g-ronimo/lama/blob/7be723c92809c3b52f1bc11c1c403081b5243656/lama_512_int8.onnx) (62 MB) and choose it the first time you inpaint with **LaMa**. The app remembers the file. On Windows, you can also save it as `%LOCALAPPDATA%\QuickCrop\models\lama_512_int8.onnx`.
+
+LaMa runs locally on 8-bit RGB and grayscale photos. In **Full size** mode, QuickCrop applies the generated fill to the full image immediately. The model generates the fill at a working size of 512 pixels, so a tight crop can still make the filled texture look softer.
 
 ## Keyboard Shortcuts
 
@@ -82,7 +94,7 @@ Outputs are located in the `dist/` directory.
 
 ## License
 
-- **Quick Crop**: Licensed under the [PolyForm Shield License 1.0.0](https://polyformproject.org/licenses/shield/1.0.0). This license allows commercial use but prohibits reselling or competing products.
+- **QuickCrop** is licensed under the [MIT License](LICENSE).
 - **Dependencies**: 
     - **PySide6**: Licensed under [LGPL v3](https://www.gnu.org/licenses/lgpl-3.0.html).
     - **Pillow**: Licensed under [HPND](https://github.com/python-pillow/Pillow/blob/main/LICENSE).

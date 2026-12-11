@@ -3,11 +3,18 @@ name = "quick-crop"
 version = "0.1.0"
 description = "A lightweight desktop tool for fast, interactive image cropping optimized for social media."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.14"
 dependencies = [
+    "numpy>=2.3",
+    "opencv-python-headless>=4.13,<5",
     "pillow>=12.1.0",
     "pyside6>=6.8.2",
 ]
+
+[project.optional-dependencies]
+lama = ["onnxruntime>=1.24,<2"]
 
 [dependency-groups]
 dev = [
